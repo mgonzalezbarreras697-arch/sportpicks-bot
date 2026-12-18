@@ -151,6 +151,7 @@ async function getDraft(db, userId) {
       transferToId: p.transferToId,
       transferToName: p.transferToName,
       withdrawAccount: p.withdrawAccount || "",
+      slipReturnMatchId: p.slipReturnMatchId || 0,
     };
   } catch {
     return { mode: "simple", items: [] };
@@ -211,13 +212,208 @@ function detectConflicts(items) {
   return warnings;
 }
 
+// --- Helpers de partidos (D1: matches, match_markets, bet_slip_items) ---
+function parseMatchCaption(caption) {
+  const parts = String(caption || "").split("|").map((s) => s.trim());
+  if (parts.length < 5) return null;
+
+  const [league, teamsRaw, kickoffAt, ...oddsRaw] = parts;
+  const teams = teamsRaw.split(/\s+vs\s+/i).map((s) => s.trim());
+  if (teams.length !== 2 || !teams[0] || !teams[1]) return null;
+
+  const odds = oddsRaw.slice(0, 3).map((x) => Number(String(x).replace(",", ".")));
+  if (odds.length === 3) {
+    if (!odds.every((n) => Number.isFinite(n) && n > 1)) return null;
+    return {
+      marketCode: "1X2",
+      league: league || "General",
+      homeTeam: teams[0],
+      awayTeam: teams[1],
+      kickoffAt: kickoffAt || new Date().toISOString().slice(0, 16).replace("T", " "),
+      odd1: roundOdd(odds[0]),
+      oddX: roundOdd(odds[1]),
+      odd2: roundOdd(odds[2]),
+    };
+  }
+
+  if (odds.length === 2) {
+    if (!odds.every((n) => Number.isFinite(n) && n > 1)) return null;
+    return {
+      marketCode: "ML",
+      league: league || "General",
+      homeTeam: teams[0],
+      awayTeam: teams[1],
+      kickoffAt: kickoffAt || new Date().toISOString().slice(0, 16).replace("T", " "),
+      odd1: roundOdd(odds[0]),
+      oddX: null,
+      odd2: roundOdd(odds[1]),
+    };
+  }
+
+  return null;
+}
+
+async function createMatchFromPhoto(db, parsed, photoFileId) {
+  const res = await db.prepare(
+    `INSERT INTO matches (league, home_team, away_team, kickoff_at, photo_file_id, status)
+     VALUES (?1, ?2, ?3, ?4, ?5, 'open')`
+  ).bind(parsed.league, parsed.homeTeam, parsed.awayTeam, parsed.kickoffAt, photoFileId).run();
+
+  const matchId = Number(res?.meta?.last_row_id || 0);
+  if (!matchId) return null;
+
+  const statements = [
+    db.prepare(
+      `INSERT INTO match_markets (match_id, market_code, selection_key, label, odds, is_active)
+       VALUES (?1, ?2, 'HOME', ?3, ?4, 1)`
+    ).bind(matchId, parsed.marketCode, parsed.homeTeam, parsed.odd1),
+  ];
+
+  if (parsed.marketCode === "1X2" && parsed.oddX != null) {
+    statements.push(
+      db.prepare(
+        `INSERT INTO match_markets (match_id, market_code, selection_key, label, odds, is_active)
+         VALUES (?1, '1X2', 'DRAW', 'Empate', ?2, 1)`
+      ).bind(matchId, parsed.oddX)
+    );
+  }
+
+  statements.push(
+    db.prepare(
+      `INSERT INTO match_markets (match_id, market_code, selection_key, label, odds, is_active)
+       VALUES (?1, ?2, 'AWAY', ?3, ?4, 1)`
+    ).bind(matchId, parsed.marketCode, parsed.awayTeam, parsed.odd2)
+  );
+
+  await db.batch(statements);
+  return matchId;
+}
+
+async function getSlipItems(db, userId) {
+  const res = await db.prepare(
+    `SELECT s.id, s.user_id, s.match_id, s.market_id, s.selection_key, s.odds_snapshot,
+            m.league, m.home_team, m.away_team, m.kickoff_at, m.photo_file_id, m.status AS match_status,
+            mk.market_code, mk.label, mk.odds, mk.is_active
+     FROM bet_slip_items s
+     JOIN matches m ON m.id = s.match_id
+     JOIN match_markets mk ON mk.id = s.market_id
+     WHERE s.user_id = ?1
+     ORDER BY s.id ASC`
+  ).bind(String(userId)).all();
+  return res?.results || [];
+}
+
+function buildMatchKeyboard(match, markets, slipCount = 0, mode = "simple") {
+  const m1 = markets.find((m) => m.selection_key === "HOME");
+  const mx = markets.find((m) => m.selection_key === "DRAW");
+  const m2 = markets.find((m) => m.selection_key === "AWAY");
+
+  const row1 = [];
+  if (m1) row1.push({ text: `${match.home_team} (${fmtOdd(m1.odds)})`, callback_data: `mpick:${match.id}:${m1.id}` });
+  if (mx) row1.push({ text: `Empate (${fmtOdd(mx.odds)})`, callback_data: `mpick:${match.id}:${mx.id}` });
+  if (m2) row1.push({ text: `${match.away_team} (${fmtOdd(m2.odds)})`, callback_data: `mpick:${match.id}:${m2.id}` });
+
+  return {
+    inline_keyboard: [
+      row1,
+      [
+        { text: mode === "combo" ? "✅ Modo Combinada" : "🔀 Combinada", callback_data: `mmode:${match.id}:${mode === "combo" ? "simple" : "combo"}` },
+        { text: `🎟 Boleto (${slipCount})`, callback_data: `mslip:open:${match.id}` },
+      ],
+      [{ text: "📋 Ver partidos", callback_data: "menu:matches" }, { text: "🏠 Menú", callback_data: "menu:home" }],
+    ],
+  };
+}
+
+async function showMatchCard(env, db, chatId, userId, matchId) {
+  const match = await db.prepare(`SELECT * FROM matches WHERE id=?1 AND status='open'`).bind(Number(matchId)).first();
+  if (!match) { await sendText(env, chatId, "⚠️ Partido no disponible."); return; }
+  const markets = (await db.prepare(
+    `SELECT * FROM match_markets WHERE match_id=?1 AND is_active=1 ORDER BY id ASC`
+  ).bind(Number(matchId)).all()).results || [];
+  const draft = await getDraft(db, userId);
+  const slipCountRow = await db.prepare(
+    `SELECT COUNT(*) AS cnt FROM bet_slip_items WHERE user_id=?1`
+  ).bind(String(userId)).first();
+  const caption =
+    `⚽ <b>${escapeHtml(match.league)}</b>\n` +
+    `<b>${escapeHtml(match.home_team)} vs ${escapeHtml(match.away_team)}</b>\n` +
+    `🕒 ${escapeHtml(match.kickoff_at)}`;
+  await sendPhotoOrText(
+    env,
+    chatId,
+    match.photo_file_id,
+    caption,
+    buildMatchKeyboard(match, markets, Number(slipCountRow?.cnt || 0), draft.mode || "simple")
+  );
+}
+
+async function showMatchesList(env, db, chatId, userId) {
+  const rows = (await db.prepare(
+    `SELECT id, league, home_team, away_team, kickoff_at FROM matches WHERE status='open' ORDER BY id DESC LIMIT 10`
+  ).all()).results || [];
+  if (!rows.length) {
+    await sendText(env, chatId, "📭 No hay partidos abiertos ahora mismo.", mainUserKeyboard());
+    return;
+  }
+  const kb = rows.map((m) => [{
+    text: `⚽ ${m.home_team} vs ${m.away_team} (${m.league})`,
+    callback_data: `mshow:${m.id}`,
+  }]);
+  kb.push([{ text: "🏠 Menú", callback_data: "menu:home" }]);
+  await sendText(env, chatId, "📋 <b>PARTIDOS ABIERTOS</b>\nElige uno para ver su captura y cuotas:", { inline_keyboard: kb });
+}
+
+async function showMatchSlip(env, db, chatId, userId, returnMatchId = 0) {
+  const draft = await getDraft(db, userId);
+  const mode = draft.mode === "combo" ? "combo" : "simple";
+  const slip = await getSlipItems(db, userId);
+  const minComboRow = await getSettingRow(db, "min_combo_legs", "3", 1);
+  const minCombo = minComboRow.enabled ? Number(minComboRow.value || 3) : 1;
+
+  if (!slip.length) {
+    await sendText(env, chatId, "🎟 <b>TU BOLETO ESTÁ VACÍO</b>", {
+      inline_keyboard: [
+        [{ text: "📋 Ver partidos", callback_data: "menu:matches" }, { text: "🏠 Menú", callback_data: "menu:home" }],
+      ],
+    });
+    return;
+  }
+
+  const activeItems = mode === "combo" ? slip : [slip[slip.length - 1]];
+  const totalOdd = calcCombinedOdd(activeItems.map((x) => ({ odd: x.odds_snapshot ?? x.odds })));
+
+  let txt = `🎟 <b>BOLETO (${mode === "combo" ? `COMBINADA · mín. ${minCombo}` : "SIMPLE"})</b>\n\n`;
+  activeItems.forEach((it, idx) => {
+    const odd = roundOdd(it.odds_snapshot ?? it.odds);
+    txt += `${idx + 1}. <b>${escapeHtml(it.home_team)} vs ${escapeHtml(it.away_team)}</b>\n    └ ${escapeHtml(it.label)} @<b>${fmtOdd(odd)}</b>\n`;
+  });
+  txt += `\n📈 Cuota total: <b>@${fmtOdd(totalOdd)}</b>`;
+
+  const kb = [
+    [
+      { text: mode === "combo" ? "✅ Combinada" : "🔀 Combinada", callback_data: `mslip:mode:${returnMatchId || 0}:combo` },
+      { text: mode === "simple" ? "✅ Simple" : "1️⃣ Simple", callback_data: `mslip:mode:${returnMatchId || 0}:simple` },
+    ],
+    [
+      { text: "💵 Apostar boleto", callback_data: `mslip:stake:${returnMatchId || 0}` },
+      { text: "🗑 Limpiar", callback_data: `mslip:clear:${returnMatchId || 0}` },
+    ],
+  ];
+  if (returnMatchId) kb.push([{ text: "⬅️ Volver al partido", callback_data: `mshow:${returnMatchId}` }]);
+  kb.push([{ text: "📋 Partidos", callback_data: "menu:matches" }, { text: "🏠 Menú", callback_data: "menu:home" }]);
+
+  await sendText(env, chatId, txt, { inline_keyboard: kb });
+}
+
 function mainUserKeyboard() {
   return {
     inline_keyboard: [
-      [{ text: "🎯 Crear apuesta", callback_data: "menu:bet:0" }, { text: "🎰 Casino", callback_data: "menu:casino" }],
-      [{ text: "💰 Saldo", callback_data: "menu:balance" }, { text: "📊 Estadísticas", callback_data: "menu:stats" }],
+      [{ text: "🎯 Crear apuesta", callback_data: "menu:bet:0" }, { text: "⚽ Partidos", callback_data: "menu:matches" }],
+      [{ text: "🎰 Casino", callback_data: "menu:casino" }, { text: "💰 Saldo", callback_data: "menu:balance" }],
+      [{ text: "📊 Estadísticas", callback_data: "menu:stats" }, { text: "📜 Mis apuestas", callback_data: "menu:mybets:all" }],
       [{ text: "➕ Depósito", callback_data: "menu:deposit" }, { text: "➖ Retirada", callback_data: "menu:withdraw" }],
-      [{ text: "💸 Transferencias", callback_data: "menu:transfer" }, { text: "📜 Mis apuestas", callback_data: "menu:mybets:all" }],
+      [{ text: "💸 Transferencias", callback_data: "menu:transfer" }],
     ],
   };
 }
@@ -226,11 +422,11 @@ function adminMainKeyboard(maintOn = false) {
   return {
     inline_keyboard: [
       [{ text: maintOn ? "🟢 Apagar Mantenimiento" : "🔴 Activar Mantenimiento", callback_data: "adm:maint_toggle" }],
-      [{ text: "🧩 Gestionar botones", callback_data: "adm:nodes:0" }, { text: "⚙️ Reglas D1", callback_data: "adm:settings" }],
-      [{ text: "💎 Ajustar saldo", callback_data: "adm:setbal" }, { text: "🔎 Perfil / Retiros", callback_data: "adm:lookup" }],
-      [{ text: "⚖️ Resolver / Revisión", callback_data: "adm:bets:pending" }, { text: "📈 Métricas hoy", callback_data: "adm:metrics" }],
-      [{ text: "🏦 Editar depósito", callback_data: "adm:editdep" }, { text: "👥 Usuarios", callback_data: "adm:users" }],
-      [{ text: "🏠 Menú usuario", callback_data: "menu:home" }],
+      [{ text: "📸 Subir partido", callback_data: "adm:upload_match" }, { text: "🧩 Gestionar botones", callback_data: "adm:nodes:0" }],
+      [{ text: "⚙️ Reglas D1", callback_data: "adm:settings" }, { text: "💎 Ajustar saldo", callback_data: "adm:setbal" }],
+      [{ text: "🔎 Perfil / Retiros", callback_data: "adm:lookup" }, { text: "⚖️ Resolver / Revisión", callback_data: "adm:bets:pending" }],
+      [{ text: "📈 Métricas hoy", callback_data: "adm:metrics" }, { text: "🏦 Editar depósito", callback_data: "adm:editdep" }],
+      [{ text: "👥 Usuarios", callback_data: "adm:users" }, { text: "🏠 Menú usuario", callback_data: "menu:home" }],
     ],
   };
 }
@@ -272,7 +468,7 @@ function winnersChannelId(env) {
   return String(env.WINNERS_CHANNEL_ID || DEFAULT_WINNERS_CHANNEL);
 }
 
-async function publishTicketToChannel(env, betId, user, items, stake, totalOdd, pot, isCombo) {
+async function publishTicketToChannel(env, betId, user, items, stake, totalOdd, pot, isCombo, photoFileId = null) {
   const ch = ticketsChannelId(env);
   const txt =
     `🎟 <b>TICKET #${betId}</b> [PENDIENTE]\n` +
@@ -280,7 +476,7 @@ async function publishTicketToChannel(env, betId, user, items, stake, totalOdd, 
     `🔀 Tipo: <b>${isCombo ? "COMBINADA" : "SIMPLE"}</b>\n` +
     items.map((x, i) => `${i + 1}. ${escapeHtml(x.title)} (@${fmtOdd(x.odd)})`).join("\n") +
     `\n💵 Stake: <b>${fmtMoney(stake)}</b> | Cuota: <b>@${fmtOdd(totalOdd)}</b>\n🏆 Retorno bruto: <b>${fmtMoney(pot)}</b>`;
-  const r = await sendText(env, ch, txt);
+  const r = await sendPhotoOrText(env, ch, photoFileId, txt);
   return r?.ok && r.result?.message_id ? String(r.result.message_id) : null;
 }
 
@@ -545,11 +741,13 @@ async function showMainMenu(env, db, chatId, userId, username) {
   const draft = await getDraft(db, userId);
   const items = Array.isArray(draft.items) ? draft.items : [];
   const odd = calcCombinedOdd(items);
+  const slipRow = await db.prepare(`SELECT COUNT(*) AS cnt FROM bet_slip_items WHERE user_id=?1`).bind(String(userId)).first();
+  const slipCnt = Number(slipRow?.cnt || 0);
   await sendText(
     env,
     chatId,
     `🏆 <b>SPORTPICKS BOT</b>\n👤 ${escapeHtml(user.username)}\n💰 Saldo: <b>${fmtMoney(user.balance)} fichas</b>\n` +
-      `🎟 Boleto: <b>${items.length} sel.</b>` + (items.length ? ` | Cuota: <b>@${fmtOdd(odd)}</b>` : ""),
+      `🎟 Boleto D1: <b>${slipCnt} sel.</b> | Borrador: <b>${items.length} sel.</b>` + (items.length ? ` | Cuota: <b>@${fmtOdd(odd)}</b>` : ""),
     mainUserKeyboard()
   );
 }
@@ -625,11 +823,12 @@ async function showAdminPanel(env, db, chatId, adminId) {
   const u = await db.prepare(`SELECT COUNT(*) AS c FROM users`).first();
   const b = await db.prepare(`SELECT COUNT(*) AS c FROM bets WHERE status='pending'`).first();
   const r = await db.prepare(`SELECT COUNT(*) AS c FROM bets WHERE status='review'`).first();
+  const m = await db.prepare(`SELECT COUNT(*) AS c FROM matches WHERE status='open'`).first();
   await sendText(
     env,
     chatId,
     `🛠 <b>PANEL ADMIN</b> | Mantenimiento: <b>${maint ? "🔴 ON" : "🟢 OFF"}</b>\n` +
-      `👥 Usuarios: <b>${u?.c || 0}</b> | ⏳ Pendientes: <b>${b?.c || 0}</b> | 🕵️ Revisión: <b>${r?.c || 0}</b>`,
+      `👥 Usuarios: <b>${u?.c || 0}</b> | ⚽ Partidos: <b>${m?.c || 0}</b> | ⏳ Pendientes: <b>${b?.c || 0}</b> | 🕵️ Revisión: <b>${r?.c || 0}</b>`,
     adminMainKeyboard(maint)
   );
 }
@@ -770,6 +969,97 @@ async function handleTextMessage(env, db, msg) {
     return;
   }
 
+  if (draft.mode === "awaiting_slip_stake") {
+    const stake = roundMoney(Number(text.replace(",", ".")));
+    if (!Number.isFinite(stake) || stake <= 0) { await sendText(env, chatId, "⚠️ Importe > 0:"); return; }
+    const slip = await getSlipItems(db, userId);
+    if (!slip.length) {
+      await saveDraft(db, userId, { ...draft, mode: draft.prevMode || "simple" });
+      await showMainMenu(env, db, chatId, userId, username);
+      return;
+    }
+    const isCombo = draft.prevMode === "combo" && slip.length > 1;
+    const minComboRow = await getSettingRow(db, "min_combo_legs", "3", 1);
+    const maxSingleRow = await getSettingRow(db, "max_single_bet", "50000", 1);
+    const maxComboRow = await getSettingRow(db, "max_combo_bet", "20000", 1);
+
+    if (isCombo && minComboRow.enabled && slip.length < Number(minComboRow.value || 3)) {
+      await sendText(env, chatId, `⚠️ Mínimo de combinada: <b>${minComboRow.value}</b> selecciones.`);
+      return;
+    }
+    if (isCombo && maxComboRow.enabled && stake > Number(maxComboRow.value || 20000)) {
+      await sendText(env, chatId, `⚠️ Máximo combinada: <b>${fmtMoney(maxComboRow.value)} fichas</b>.`);
+      return;
+    }
+    if (!isCombo && maxSingleRow.enabled && stake > Number(maxSingleRow.value || 50000)) {
+      await sendText(env, chatId, `⚠️ Máximo sencilla: <b>${fmtMoney(maxSingleRow.value)} fichas</b>.`);
+      return;
+    }
+
+    const activeSlip = isCombo ? slip : [slip[slip.length - 1]];
+    const betItems = activeSlip.map((x) => ({
+      id: Number(x.market_id),
+      parentId: Number(x.match_id),
+      title: `${x.home_team} vs ${x.away_team} — ${x.label}`,
+      odd: roundOdd(x.odds_snapshot ?? x.odds),
+    }));
+    const totalOdd = calcCombinedOdd(betItems);
+    const pot = roundMoney(stake * totalOdd);
+
+    const debit = await db.prepare(
+      `UPDATE users SET balance = ROUND(balance - ?1, 2) WHERE user_id=?2 AND balance >= ?1`
+    ).bind(stake, userId).run();
+    if (!debit?.meta?.changes) {
+      await sendText(env, chatId, "❌ Saldo insuficiente.");
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const ins = await db.prepare(
+      `INSERT INTO bets (user_id, selections_json, stake, total_odd, potential_win, status, created_at)
+       VALUES (?1,?2,?3,?4,?5,'pending',?6)`
+    ).bind(userId, JSON.stringify({ type: isCombo ? "combo" : "simple", items: betItems }), stake, totalOdd, pot, now).run();
+    const betId = Number(ins?.meta?.last_row_id || 0);
+
+    for (const it of betItems) {
+      await db.prepare(
+        `INSERT INTO ticket_legs (bet_id, sport, match_id, market_type, metric_key, selection, odd, status, created_at)
+         VALUES (?1,'general',?2,'1X2','default',?3,?4,'pending',?5)`
+      ).bind(betId, String(it.parentId), String(it.title), Number(it.odd || 1), now).run().catch(() => {});
+    }
+
+    await writeLedger(db, {
+      userId,
+      refType: "bet",
+      refId: String(betId),
+      deltaBalance: -stake,
+      stakeAmount: stake,
+      grossAmount: 0,
+      netProfit: -stake,
+      note: isCombo ? "combo_slip_stake" : "simple_slip_stake",
+    });
+
+    const user = await ensureUser(db, userId, username);
+    const photoFileId = activeSlip[0]?.photo_file_id || null;
+    const ticketMsgId = await publishTicketToChannel(env, betId, user, betItems, stake, totalOdd, pot, isCombo, photoFileId).catch(() => null);
+    if (ticketMsgId) {
+      await db.prepare(`UPDATE bets SET ticket_msg_id=?1 WHERE id=?2`).bind(ticketMsgId, betId).run().catch(() => {});
+    }
+
+    await db.prepare(`DELETE FROM bet_slip_items WHERE user_id=?1`).bind(userId).run();
+    await saveDraft(db, userId, { ...draft, mode: draft.prevMode === "combo" ? "combo" : "simple", items: [] });
+
+    await sendText(
+      env,
+      chatId,
+      `✅ <b>APUESTA #${betId} (${isCombo ? "COMBINADA" : "SIMPLE"})</b>\n` +
+        betItems.map((x, i) => `${i + 1}. ${escapeHtml(x.title)} (@${fmtOdd(x.odd)})`).join("\n") +
+        `\n💵 Stake: <b>${fmtMoney(stake)}</b> @<b>${fmtOdd(totalOdd)}</b>\n🏆 Retorno bruto: <b>${fmtMoney(pot)}</b>\n💰 Saldo: <b>${fmtMoney(user.balance)}</b>`,
+      mainUserKeyboard()
+    );
+    return;
+  }
+
   if (draft.mode === "awaiting_stake") {
     const stake = roundMoney(Number(text.replace(",", ".")));
     if (!Number.isFinite(stake) || stake <= 0) { await sendText(env, chatId, "⚠️ Importe > 0:"); return; }
@@ -903,12 +1193,34 @@ async function handleTextMessage(env, db, msg) {
 async function handlePhotoMessage(env, db, msg) {
   const userId = String(msg.from.id);
   if (!isAdmin(userId, env)) return;
+  const fileId = msg.photo?.[msg.photo.length - 1]?.file_id;
+  if (!fileId) return;
+
   const st = await getAdminState(db, userId);
-  if (st?.step === "set_photo" && msg.photo?.length) {
-    const fileId = msg.photo[msg.photo.length - 1].file_id;
+  if (st?.step === "set_photo") {
     await db.prepare(`UPDATE nodes SET photo_file_id=?1 WHERE id=?2`).bind(fileId, Number(st.nodeId)).run();
     await clearAdminState(db, userId);
     await showAdminNodes(env, db, msg.chat.id, userId, Number(st.nodeId));
+    return;
+  }
+
+  if (st?.step === "upload_match" || (msg.caption && msg.caption.includes("|"))) {
+    const parsed = parseMatchCaption(msg.caption);
+    if (!parsed) {
+      await sendText(
+        env,
+        msg.chat.id,
+        "⚠️ Formato inválido. Usa:\n" +
+          "• 1X2 (3 cuotas): <code>Liga | Local vs Visitante | 2026-12-20 21:00 | 1.85 | 3.60 | 4.20</code>\n" +
+          "• ML (2 cuotas): <code>NBA | Local vs Visitante | 2026-12-23 02:00 | 1.90 | 1.95</code>"
+      );
+      return;
+    }
+    const matchId = await createMatchFromPhoto(db, parsed, fileId);
+    await clearAdminState(db, userId);
+    if (!matchId) { await sendText(env, msg.chat.id, "❌ Error guardando partido."); return; }
+    await sendText(env, msg.chat.id, `✅ Partido #${matchId} (${parsed.marketCode}) creado. Vista previa:`);
+    await showMatchCard(env, db, msg.chat.id, userId, matchId);
   }
 }
 
@@ -928,6 +1240,91 @@ async function handleCallbackQuery(env, db, cq) {
 
   if (data === "noop") { await answerCb(env, cqId, "Cerrado."); return; }
   if (data === "menu:home") { await answerCb(env, cqId); await showMainMenu(env, db, chatId, userId, username); return; }
+  if (data === "menu:matches") { await answerCb(env, cqId); await showMatchesList(env, db, chatId, userId); return; }
+  if (data.startsWith("mshow:")) {
+    await answerCb(env, cqId);
+    await showMatchCard(env, db, chatId, userId, Number(data.split(":")[1] || 0));
+    return;
+  }
+  if (data.startsWith("mmode:")) {
+    const [, matchIdStr, newMode] = data.split(":");
+    const d = await getDraft(db, userId);
+    const mode = newMode === "combo" ? "combo" : "simple";
+    await saveDraft(db, userId, { ...d, mode });
+    await answerCb(env, cqId, mode === "combo" ? "Modo Combinada" : "Modo Simple");
+    await showMatchCard(env, db, chatId, userId, Number(matchIdStr || 0));
+    return;
+  }
+  if (data.startsWith("mpick:")) {
+    const [, matchIdStr, marketIdStr] = data.split(":");
+    const matchId = Number(matchIdStr || 0);
+    const marketId = Number(marketIdStr || 0);
+    const mk = await db.prepare(
+      `SELECT mk.*, m.status FROM match_markets mk JOIN matches m ON m.id = mk.match_id
+       WHERE mk.id=?1 AND mk.match_id=?2 AND mk.is_active=1 AND m.status='open'`
+    ).bind(marketId, matchId).first();
+    if (!mk) { await answerCb(env, cqId, "Mercado no disponible.", true); return; }
+
+    const d = await getDraft(db, userId);
+    const mode = d.mode === "combo" ? "combo" : "simple";
+    const existing = await db.prepare(
+      `SELECT id, market_id FROM bet_slip_items WHERE user_id=?1 AND match_id=?2`
+    ).bind(userId, matchId).first();
+
+    if (mode === "combo" && existing && Number(existing.market_id) !== marketId) {
+      await answerCb(env, cqId, "Ya tienes una selección de este partido en la combinada.", true);
+      return;
+    }
+
+    if (mode === "simple") {
+      await db.prepare(`DELETE FROM bet_slip_items WHERE user_id=?1`).bind(userId).run();
+    }
+
+    await db.prepare(
+      `INSERT INTO bet_slip_items (user_id, match_id, market_id, selection_key, odds_snapshot)
+       VALUES (?1,?2,?3,?4,?5)
+       ON CONFLICT(user_id, match_id, market_id) DO UPDATE SET odds_snapshot=?5`
+    ).bind(userId, matchId, marketId, String(mk.selection_key), roundOdd(mk.odds)).run();
+
+    await answerCb(env, cqId, `+ ${mk.label} (@${fmtOdd(mk.odds)})`);
+    await showMatchCard(env, db, chatId, userId, matchId);
+    return;
+  }
+  if (data.startsWith("mslip:open:")) {
+    const matchId = Number(data.split(":")[2] || 0);
+    await answerCb(env, cqId);
+    await showMatchSlip(env, db, chatId, userId, matchId);
+    return;
+  }
+  if (data.startsWith("mslip:mode:")) {
+    const [, , matchIdStr, newMode] = data.split(":");
+    const d = await getDraft(db, userId);
+    await saveDraft(db, userId, { ...d, mode: newMode === "combo" ? "combo" : "simple" });
+    await answerCb(env, cqId, "Modo actualizado.");
+    await showMatchSlip(env, db, chatId, userId, Number(matchIdStr || 0));
+    return;
+  }
+  if (data.startsWith("mslip:clear:")) {
+    const matchId = Number(data.split(":")[2] || 0);
+    await db.prepare(`DELETE FROM bet_slip_items WHERE user_id=?1`).bind(userId).run();
+    await answerCb(env, cqId, "Boleto limpiado.");
+    await showMatchSlip(env, db, chatId, userId, matchId);
+    return;
+  }
+  if (data.startsWith("mslip:stake:")) {
+    const matchId = Number(data.split(":")[2] || 0);
+    const slip = await getSlipItems(db, userId);
+    if (!slip.length) { await answerCb(env, cqId, "Boleto vacío.", true); return; }
+    const d = await getDraft(db, userId);
+    const mode = d.mode === "combo" ? "combo" : "simple";
+    const active = mode === "combo" ? slip : [slip[slip.length - 1]];
+    const odd = calcCombinedOdd(active.map((x) => ({ odd: x.odds_snapshot ?? x.odds })));
+    await saveDraft(db, userId, { ...d, mode: "awaiting_slip_stake", prevMode: mode, slipReturnMatchId: matchId });
+    await answerCb(env, cqId);
+    await sendText(env, chatId, `💵 Cuota: <b>@${fmtOdd(odd)}</b>. Escribe tu stake:`);
+    return;
+  }
+
   if (data.startsWith("menu:bet:")) { await answerCb(env, cqId); await showBetBuilder(env, db, chatId, userId, username, Number(data.split(":")[2] || 0)); return; }
   if (data === "menu:casino") { await answerCb(env, cqId); await showCasinoScreen(env, db, chatId, userId, username); return; }
   if (data.startsWith("casino:spin:")) { await answerCb(env, cqId); await playCasinoSpin(env, db, chatId, userId, username, Number(data.split(":")[2] || 0)); return; }
@@ -1018,6 +1415,18 @@ async function handleCallbackQuery(env, db, cq) {
     if (!isAdmin(userId, env)) { await answerCb(env, cqId, "Solo admin.", true); return; }
     const parts = data.split(":");
     if (data === "adm:home") { await answerCb(env, cqId); await showAdminPanel(env, db, chatId, userId); return; }
+    if (data === "adm:upload_match") {
+      await setAdminState(db, userId, { step: "upload_match" });
+      await answerCb(env, cqId);
+      await sendText(
+        env,
+        chatId,
+        "📸 Envía la captura recortada con el caption:\n" +
+          "• 1X2 (3 cuotas): <code>Liga | Local vs Visitante | 2026-12-20 21:00 | 1.85 | 3.60 | 4.20</code>\n" +
+          "• ML (2 cuotas): <code>NBA | Local vs Visitante | 2026-12-23 02:00 | 1.90 | 1.95</code>"
+      );
+      return;
+    }
     if (data === "adm:maint_toggle") {
       const next = maint ? "0" : "1";
       await setSetting(db, "maintenance_mode", next, 1);
@@ -1226,7 +1635,6 @@ export default {
   async scheduled(event, env, ctx) {
     const db = env.DB;
     if (!db) return;
-    // Hook listo para conectar tu API de resultados; si no hay fuente externa, deja pendientes intactos
     if (!env.SPORTS_RESULTS_URL) return;
     try {
       const resp = await fetch(env.SPORTS_RESULTS_URL);
