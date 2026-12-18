@@ -1,6 +1,8 @@
 const DEFAULT_ODD = 1.85;
 const DEFAULT_DEPOSIT_TEXT =
   "Deposita tus fichas en:\n• Cuenta 1: (edita esto desde el bot)\n• Cuenta 2: (opcional)";
+const DEFAULT_TICKETS_CHANNEL = "-1005685468299";
+const DEFAULT_WINNERS_CHANNEL = "-1005977157418";
 
 function parseAdminIds(env) {
   return String(env.ADMIN_IDS || "").split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
@@ -28,26 +30,51 @@ function calcCombinedOdd(items) {
   if (!items || items.length === 0) return 1;
   return roundOdd(items.reduce((acc, it) => acc * Number(it.odd || 1), 1));
 }
-
-async function getSetting(db, key, fallback = "") {
-  try {
-    const row = await db.prepare(`SELECT value FROM bot_settings WHERE key=?1`).bind(key).first();
-    if (row?.value != null) return String(row.value);
-  } catch {}
-  const row = await db.prepare(`SELECT selections_json FROM draft_bets WHERE user_id=?1`).bind(`setting:${key}`).first();
-  if (!row?.selections_json) return fallback;
-  try { return JSON.parse(row.selections_json).value ?? fallback; } catch { return fallback; }
+function secureRandom() {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return arr[0] / 4294967296;
 }
 
-async function setSetting(db, key, value) {
+async function getSettingRow(db, key, fallbackValue, fallbackEnabled = 1) {
+  try {
+    const row = await db.prepare(`SELECT value, enabled FROM bot_settings WHERE key=?1`).bind(key).first();
+    if (row) {
+      return { value: String(row.value ?? fallbackValue), enabled: Number(row.enabled ?? 1) === 1 };
+    }
+  } catch {}
+  return { value: String(fallbackValue), enabled: Boolean(fallbackEnabled) };
+}
+
+async function getSetting(db, key, fallback = "") {
+  const row = await getSettingRow(db, key, fallback, 1);
+  return row.enabled ? row.value : fallback;
+}
+
+async function setSetting(db, key, value, enabled = 1) {
+  await db.prepare(
+    `INSERT INTO bot_settings (key, value, enabled, updated_at) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(key) DO UPDATE SET value=?2, enabled=?3, updated_at=?4`
+  ).bind(key, String(value), Number(enabled) ? 1 : 0, new Date().toISOString()).run();
+}
+
+async function writeLedger(db, entry) {
   try {
     await db.prepare(
-      `INSERT INTO bot_settings (key, value) VALUES (?1, ?2)
-       ON CONFLICT(key) DO UPDATE SET value=?2`
-    ).bind(key, String(value)).run();
-    return;
-  } catch {}
-  await saveDraft(db, `setting:${key}`, { value: String(value) });
+      `INSERT INTO ledger (user_id, ref_type, ref_id, delta_balance, stake_amount, gross_amount, net_profit, note, created_at)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)`
+    ).bind(
+      String(entry.userId),
+      String(entry.refType),
+      entry.refId != null ? String(entry.refId) : null,
+      roundMoney(entry.deltaBalance || 0),
+      roundMoney(entry.stakeAmount || 0),
+      roundMoney(entry.grossAmount || 0),
+      roundMoney(entry.netProfit || 0),
+      entry.note || "",
+      new Date().toISOString()
+    ).run();
+  } catch (e) { console.error("ledger error:", e); }
 }
 
 async function getWithdrawAccount(db, userId) {
@@ -63,9 +90,7 @@ async function getWithdrawAccount(db, userId) {
 async function setWithdrawAccount(db, userId, account) {
   const uid = String(userId);
   const clean = String(account || "").trim();
-  try {
-    await db.prepare(`UPDATE users SET withdraw_account=?1 WHERE user_id=?2`).bind(clean, uid).run();
-  } catch {}
+  try { await db.prepare(`UPDATE users SET withdraw_account=?1 WHERE user_id=?2`).bind(clean, uid).run(); } catch {}
   const draft = await getDraft(db, uid);
   await saveDraft(db, uid, { ...draft, withdrawAccount: clean });
 }
@@ -94,9 +119,7 @@ async function getWithdrawalRecord(db, wdId) {
 }
 
 async function updateWithdrawalStatus(db, wdId, status) {
-  try {
-    await db.prepare(`UPDATE withdrawals SET status=?1 WHERE id=?2`).bind(status, Number(wdId)).run();
-  } catch {}
+  try { await db.prepare(`UPDATE withdrawals SET status=?1 WHERE id=?2`).bind(status, Number(wdId)).run(); } catch {}
   const rec = await getWithdrawalRecord(db, wdId);
   if (rec) await saveDraft(db, `wd:${wdId}`, { ...rec, status });
 }
@@ -166,22 +189,47 @@ async function getChildNodes(db, parentId) {
   return (await db.prepare(`SELECT * FROM nodes WHERE parent_id = ?1 ORDER BY id ASC`).bind(Number(parentId)).all()).results || [];
 }
 
+function detectConflicts(items) {
+  const warnings = [];
+  const byMatch = new Map();
+  for (const it of items || []) {
+    const key = String(it.parentId || it.id || "general");
+    const list = byMatch.get(key) || [];
+    list.push(it);
+    byMatch.set(key, list);
+  }
+  for (const [, list] of byMatch.entries()) {
+    if (list.length < 2) continue;
+    const titles = list.map((x) => String(x.title || "").toLowerCase());
+    if (titles.some((t) => t.includes("local") || t.includes("1")) && titles.some((t) => t.includes("empate") || t.includes("x"))) {
+      warnings.push("Posible choque 1 / X en el mismo evento (sub-combo a revisar).");
+    }
+    if (titles.some((t) => t.includes("over") || t.includes("más")) && titles.some((t) => t.includes("under") || t.includes("menos"))) {
+      warnings.push("Posible choque Over/Under en el mismo evento.");
+    }
+  }
+  return warnings;
+}
+
 function mainUserKeyboard() {
   return {
     inline_keyboard: [
-      [{ text: "🎯 Crear apuesta", callback_data: "menu:bet:0" }, { text: "💰 Saldo", callback_data: "menu:balance" }],
+      [{ text: "🎯 Crear apuesta", callback_data: "menu:bet:0" }, { text: "🎰 Casino", callback_data: "menu:casino" }],
+      [{ text: "💰 Saldo", callback_data: "menu:balance" }, { text: "📊 Estadísticas", callback_data: "menu:stats" }],
       [{ text: "➕ Depósito", callback_data: "menu:deposit" }, { text: "➖ Retirada", callback_data: "menu:withdraw" }],
-      [{ text: "💸 Transferencias", callback_data: "menu:transfer" }],
-      [{ text: "📜 Mis apuestas", callback_data: "menu:mybets" }],
+      [{ text: "💸 Transferencias", callback_data: "menu:transfer" }, { text: "📜 Mis apuestas", callback_data: "menu:mybets:all" }],
     ],
   };
 }
-function adminMainKeyboard() {
+
+function adminMainKeyboard(maintOn = false) {
   return {
     inline_keyboard: [
-      [{ text: "🧩 Gestionar botones", callback_data: "adm:nodes:0" }, { text: "💎 Poner fichas", callback_data: "adm:setbal" }],
-      [{ text: "🔎 Perfil / Retiros", callback_data: "adm:lookup" }, { text: "🏦 Editar depósito", callback_data: "adm:editdep" }],
-      [{ text: "⚖️ Resolver apuestas", callback_data: "adm:bets" }, { text: "📊 Usuarios", callback_data: "adm:users" }],
+      [{ text: maintOn ? "🟢 Apagar Mantenimiento" : "🔴 Activar Mantenimiento", callback_data: "adm:maint_toggle" }],
+      [{ text: "🧩 Gestionar botones", callback_data: "adm:nodes:0" }, { text: "⚙️ Reglas D1", callback_data: "adm:settings" }],
+      [{ text: "💎 Ajustar saldo", callback_data: "adm:setbal" }, { text: "🔎 Perfil / Retiros", callback_data: "adm:lookup" }],
+      [{ text: "⚖️ Resolver / Revisión", callback_data: "adm:bets:pending" }, { text: "📈 Métricas hoy", callback_data: "adm:metrics" }],
+      [{ text: "🏦 Editar depósito", callback_data: "adm:editdep" }, { text: "👥 Usuarios", callback_data: "adm:users" }],
       [{ text: "🏠 Menú usuario", callback_data: "menu:home" }],
     ],
   };
@@ -198,6 +246,12 @@ async function sendText(env, chatId, text, replyMarkup = null) {
   if (replyMarkup) body.reply_markup = replyMarkup;
   return await tgApi(env, "sendMessage", body);
 }
+async function editText(env, chatId, messageId, text, replyMarkup = null) {
+  if (!chatId || !messageId) return null;
+  const body = { chat_id: chatId, message_id: Number(messageId), text, parse_mode: "HTML" };
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  return await tgApi(env, "editMessageText", body);
+}
 async function sendPhotoOrText(env, chatId, photoFileId, caption, replyMarkup = null) {
   if (photoFileId) {
     const body = { chat_id: chatId, photo: photoFileId, caption, parse_mode: "HTML" };
@@ -211,46 +265,263 @@ async function answerCb(env, id, text = "", showAlert = false) {
   return await tgApi(env, "answerCallbackQuery", { callback_query_id: id, text, show_alert: showAlert });
 }
 
+function ticketsChannelId(env) {
+  return String(env.TICKETS_CHANNEL_ID || DEFAULT_TICKETS_CHANNEL);
+}
+function winnersChannelId(env) {
+  return String(env.WINNERS_CHANNEL_ID || DEFAULT_WINNERS_CHANNEL);
+}
+
+async function publishTicketToChannel(env, betId, user, items, stake, totalOdd, pot, isCombo) {
+  const ch = ticketsChannelId(env);
+  const txt =
+    `🎟 <b>TICKET #${betId}</b> [PENDIENTE]\n` +
+    `👤 ${escapeHtml(user.username)} (<code>${user.user_id}</code>)\n` +
+    `🔀 Tipo: <b>${isCombo ? "COMBINADA" : "SIMPLE"}</b>\n` +
+    items.map((x, i) => `${i + 1}. ${escapeHtml(x.title)} (@${fmtOdd(x.odd)})`).join("\n") +
+    `\n💵 Stake: <b>${fmtMoney(stake)}</b> | Cuota: <b>@${fmtOdd(totalOdd)}</b>\n🏆 Retorno bruto: <b>${fmtMoney(pot)}</b>`;
+  const r = await sendText(env, ch, txt);
+  return r?.ok && r.result?.message_id ? String(r.result.message_id) : null;
+}
+
+async function publishWinnerToChannel(env, bet, outcome) {
+  const ch = winnersChannelId(env);
+  const stake = Number(bet.stake || 0);
+  const gross = outcome === "won" ? Number(bet.potential_win || 0) : stake;
+  const net = roundMoney(gross - stake);
+  const txt =
+    `🏆 <b>TICKET #${bet.id} — ${outcome === "won" ? "GANADA" : "ANULADA"}</b>\n` +
+    `👤 Usuario: <code>${bet.user_id}</code>\n` +
+    `💵 Stake: <b>${fmtMoney(stake)}</b> | Cuota: <b>@${fmtOdd(bet.total_odd)}</b>\n` +
+    `💎 Retorno bruto: <b>${fmtMoney(gross)}</b>` + (outcome === "won" ? ` (Neto: +${fmtMoney(net)})` : "");
+  const r = await sendText(env, ch, txt);
+  return r?.ok && r.result?.message_id ? String(r.result.message_id) : null;
+}
+
+async function settleBetAtomic(env, db, betId, outcome, actorNote = "admin") {
+  const valid = ["won", "lost", "void", "review"];
+  if (!valid.includes(outcome)) return { ok: false, reason: "invalid_outcome" };
+
+  const bet = await db.prepare(`SELECT * FROM bets WHERE id=?1`).bind(Number(betId)).first();
+  if (!bet) return { ok: false, reason: "not_found" };
+  if (bet.status !== "pending" && bet.status !== "review") {
+    return { ok: false, reason: "already_settled", status: bet.status };
+  }
+
+  const now = new Date().toISOString();
+  const upd = await db.prepare(
+    `UPDATE bets SET status=?1, settled_at=?2 WHERE id=?3 AND status IN ('pending','review')`
+  ).bind(outcome, now, Number(betId)).run();
+  if (!upd?.meta?.changes) {
+    return { ok: false, reason: "race_blocked" };
+  }
+
+  let credit = 0;
+  let refType = "bet_lost";
+  if (outcome === "won") {
+    credit = roundMoney(bet.potential_win || 0);
+    refType = "payout_gross";
+  } else if (outcome === "void") {
+    credit = roundMoney(bet.stake || 0);
+    refType = "refund";
+  }
+
+  let newBal = null;
+  if (credit > 0) {
+    const u = await db.prepare(`SELECT balance FROM users WHERE user_id=?1`).bind(String(bet.user_id)).first();
+    newBal = roundMoney(Number(u?.balance || 0) + credit);
+    await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(newBal, String(bet.user_id)).run();
+    const stake = roundMoney(bet.stake || 0);
+    await writeLedger(db, {
+      userId: bet.user_id,
+      refType,
+      refId: String(betId),
+      deltaBalance: credit,
+      stakeAmount: stake,
+      grossAmount: credit,
+      netProfit: outcome === "won" ? roundMoney(credit - stake) : 0,
+      note: `${actorNote}:${outcome}`,
+    });
+  } else if (outcome === "lost") {
+    await writeLedger(db, {
+      userId: bet.user_id,
+      refType: "bet_lost",
+      refId: String(betId),
+      deltaBalance: 0,
+      stakeAmount: roundMoney(bet.stake || 0),
+      grossAmount: 0,
+      netProfit: -roundMoney(bet.stake || 0),
+      note: `${actorNote}:lost`,
+    });
+  }
+
+  if (bet.ticket_msg_id) {
+    const label = outcome === "won" ? "✅ GANADA" : outcome === "void" ? "↩️ ANULADA" : outcome === "review" ? "🕵️ REVISIÓN" : "❌ PERDIDA";
+    await editText(
+      env,
+      ticketsChannelId(env),
+      bet.ticket_msg_id,
+      `🎟 <b>TICKET #${bet.id}</b> [${label}]\n💵 Stake: <b>${fmtMoney(bet.stake)}</b> @<b>${fmtOdd(bet.total_odd)}</b> | Bruto: <b>${fmtMoney(bet.potential_win)}</b>`
+    ).catch(() => {});
+  }
+
+  let winnerMsgId = bet.winner_msg_id || null;
+  if (outcome === "won" || outcome === "void") {
+    winnerMsgId = await publishWinnerToChannel(env, bet, outcome).catch(() => null);
+    if (winnerMsgId) {
+      await db.prepare(`UPDATE bets SET winner_msg_id=?1 WHERE id=?2`).bind(winnerMsgId, Number(betId)).run().catch(() => {});
+    }
+  }
+
+  return { ok: true, bet, credit, newBal };
+}
+
+async function isMaintenanceOn(db) {
+  const row = await getSettingRow(db, "maintenance_mode", "0", 1);
+  return row.enabled && String(row.value) === "1";
+}
+
 async function showDepositScreen(env, db, chatId, userId) {
   const depText = await getSetting(db, "deposit_text", DEFAULT_DEPOSIT_TEXT);
+  const minDepRow = await getSettingRow(db, "min_deposit", "500", 1);
   const rows = [];
-  if (isAdmin(userId, env)) {
-    rows.push([{ text: "✏️ Editar depósito", callback_data: "adm:editdep" }]);
-  }
+  if (isAdmin(userId, env)) rows.push([{ text: "✏️ Editar depósito", callback_data: "adm:editdep" }]);
   rows.push([{ text: "💰 Saldo", callback_data: "menu:balance" }, { text: "🏠 Menú", callback_data: "menu:home" }]);
-  await sendText(
-    env,
-    chatId,
-    `➕ <b>DEPÓSITO DE FICHAS</b>\n\n${escapeHtml(depText)}\n\n🆔 Tu ID: <code>${userId}</code>`,
-    { inline_keyboard: rows }
-  );
+  const minLine = minDepRow.enabled ? `\n⚠️ Depósito mínimo: <b>${fmtMoney(minDepRow.value)} fichas</b>` : "";
+  await sendText(env, chatId, `➕ <b>DEPÓSITO DE FICHAS</b>\n\n${escapeHtml(depText)}${minLine}\n\n🆔 Tu ID: <code>${userId}</code>`, { inline_keyboard: rows });
 }
 
 async function showWithdrawScreen(env, db, chatId, userId, username) {
   const u = await ensureUser(db, userId, username);
   const acc = await getWithdrawAccount(db, userId);
-  const rows = [];
   if (!acc) {
     const d = await getDraft(db, userId);
     await saveDraft(db, userId, { ...d, mode: "awaiting_withdraw_account" });
-    await sendText(
-      env,
-      chatId,
-      `➖ <b>RETIRADA</b>\n💰 Saldo: <b>${fmtMoney(u.balance)} fichas</b>\n\nPrimero escribe tu <b># de cuenta de fichas</b> donde recibirás retiradas:`,
-      { inline_keyboard: [[{ text: "🏠 Menú", callback_data: "menu:home" }]] }
-    );
+    await sendText(env, chatId, `➖ <b>RETIRADA</b>\n💰 Saldo: <b>${fmtMoney(u.balance)} fichas</b>\n\nEscribe tu <b># de cuenta de fichas</b>:`, { inline_keyboard: [[{ text: "🏠 Menú", callback_data: "menu:home" }]] });
     return;
   }
-  if (u.balance > 0) {
-    rows.push([{ text: "💵 Cifra que desea retirar", callback_data: "wd:ask_amount" }]);
-  }
+  const rows = [];
+  if (u.balance > 0) rows.push([{ text: "💵 Cifra que desea retirar", callback_data: "wd:ask_amount" }]);
   rows.push([{ text: "✏️ Cambiar cuenta retiro", callback_data: "wd:change_acc" }]);
   rows.push([{ text: "🏠 Menú", callback_data: "menu:home" }]);
+  await sendText(env, chatId, `➖ <b>RETIRADA</b>\n💰 Saldo: <b>${fmtMoney(u.balance)} fichas</b>\n🏦 Cuenta: <code>${escapeHtml(acc)}</code>`, { inline_keyboard: rows });
+}
+
+async function showCasinoScreen(env, db, chatId, userId, username) {
+  const enabledRow = await getSettingRow(db, "casino_enabled", "1", 1);
+  if (!enabledRow.enabled || String(enabledRow.value) !== "1") {
+    await sendText(env, chatId, "🎰 Casino desactivado temporalmente.", mainUserKeyboard());
+    return;
+  }
+  const u = await ensureUser(db, userId, username);
   await sendText(
     env,
     chatId,
-    `➖ <b>RETIRADA</b>\n💰 Saldo: <b>${fmtMoney(u.balance)} fichas</b>\n🏦 Cuenta registrada: <code>${escapeHtml(acc)}</code>`,
-    { inline_keyboard: rows }
+    `🎰 <b>CASINO — TRAGAMONEDAS</b>\n💰 Saldo: <b>${fmtMoney(u.balance)} fichas</b>\nElige tu tirada (descuento previo + retorno bruto al ganar):`,
+    {
+      inline_keyboard: [
+        [{ text: "🎲 Tirar 10", callback_data: "casino:spin:10" }, { text: "🎲 Tirar 50", callback_data: "casino:spin:50" }],
+        [{ text: "🎲 Tirar 100", callback_data: "casino:spin:100" }, { text: "🎲 Tirar 500", callback_data: "casino:spin:500" }],
+        [{ text: "🏠 Menú", callback_data: "menu:home" }],
+      ],
+    }
+  );
+}
+
+async function playCasinoSpin(env, db, chatId, userId, username, stake) {
+  const enabledRow = await getSettingRow(db, "casino_enabled", "1", 1);
+  if (!enabledRow.enabled || String(enabledRow.value) !== "1") {
+    await sendText(env, chatId, "🎰 Casino desactivado.", mainUserKeyboard());
+    return;
+  }
+  stake = roundMoney(stake);
+  if (stake <= 0) return;
+
+  const houseWinRow = await getSettingRow(db, "casino_house_win_pct", "75", 1);
+  const houseWinPct = houseWinRow.enabled ? Math.min(99, Math.max(0, Number(houseWinRow.value || 75))) : 75;
+
+  const debit = await db.prepare(
+    `UPDATE users SET balance = ROUND(balance - ?1, 2) WHERE user_id=?2 AND balance >= ?1`
+  ).bind(stake, String(userId)).run();
+  if (!debit?.meta?.changes) {
+    await sendText(env, chatId, "❌ Saldo insuficiente para esa tirada.", mainUserKeyboard());
+    return;
+  }
+
+  await writeLedger(db, {
+    userId,
+    refType: "casino_bet",
+    refId: `spin_${Date.now()}`,
+    deltaBalance: -stake,
+    stakeAmount: stake,
+    grossAmount: 0,
+    netProfit: -stake,
+    note: "slots_stake",
+  });
+
+  const r = secureRandom() * 100;
+  let mult = 0;
+  let reels = ["🍋", "🍒", "🔔"];
+  if (r >= houseWinPct) {
+    const winRoll = secureRandom();
+    if (winRoll < 0.65) { mult = 2; reels = ["🍒", "🍒", "🍒"]; }
+    else if (winRoll < 0.92) { mult = 3; reels = ["💎", "💎", "💎"]; }
+    else { mult = 5; reels = ["👑", "👑", "👑"]; }
+  }
+
+  const grossPayout = roundMoney(stake * mult);
+  if (grossPayout > 0) {
+    await db.prepare(`UPDATE users SET balance = ROUND(balance + ?1, 2) WHERE user_id=?2`).bind(grossPayout, String(userId)).run();
+    await writeLedger(db, {
+      userId,
+      refType: "casino_win",
+      refId: `spin_${Date.now()}`,
+      deltaBalance: grossPayout,
+      stakeAmount: stake,
+      grossAmount: grossPayout,
+      netProfit: roundMoney(grossPayout - stake),
+      note: `slots_x${mult}`,
+    });
+  }
+
+  await db.prepare(
+    `INSERT INTO casino_spins (user_id, game, stake, payout_gross, house_win_pct, result_json, created_at)
+     VALUES (?1,'slots',?2,?3,?4,?5,?6)`
+  ).bind(String(userId), stake, grossPayout, houseWinPct, JSON.stringify({ reels, mult }), new Date().toISOString()).run().catch(() => {});
+
+  const u = await ensureUser(db, userId, username);
+  const msg = grossPayout > 0
+    ? `🎰 <b>[ ${reels.join(" | ")} ]</b>\n🎉 ¡Premio x${mult}! Retorno bruto: <b>${fmtMoney(grossPayout)} fichas</b>\n💰 Saldo: <b>${fmtMoney(u.balance)}</b>`
+    : `🎰 <b>[ ${reels.join(" | ")} ]</b>\nSin premio (-${fmtMoney(stake)} fichas)\n💰 Saldo: <b>${fmtMoney(u.balance)}</b>`;
+  await sendText(env, chatId, msg, {
+    inline_keyboard: [
+      [{ text: `🔁 Repetir ${fmtMoney(stake)}`, callback_data: `casino:spin:${fmtMoney(stake)}` }],
+      [{ text: "🎰 Cambiar importe", callback_data: "menu:casino" }, { text: "🏠 Menú", callback_data: "menu:home" }],
+    ],
+  });
+}
+
+async function showStatsScreen(env, db, chatId, userId, username) {
+  const u = await ensureUser(db, userId, username);
+  const agg = await db.prepare(
+    `SELECT COUNT(*) AS total_bets,
+            COALESCE(SUM(stake),0) AS staked,
+            COALESCE(SUM(CASE WHEN status='won' THEN potential_win WHEN status='void' THEN stake ELSE 0 END),0) AS returned_gross,
+            SUM(CASE WHEN status='won' THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN status IN ('won','lost') THEN 1 ELSE 0 END) AS settled
+     FROM bets WHERE user_id=?1`
+  ).bind(String(userId)).first();
+  const staked = Number(agg?.staked || 0);
+  const ret = Number(agg?.returned_gross || 0);
+  const net = roundMoney(ret - staked);
+  const settled = Number(agg?.settled || 0);
+  const wins = Number(agg?.wins || 0);
+  const winRate = settled > 0 ? ((wins / settled) * 100).toFixed(1) : "0.0";
+  await sendText(
+    env,
+    chatId,
+    `📊 <b>TUS ESTADÍSTICAS</b>\n👤 ${escapeHtml(u.username)}\n• Tickets: <b>${agg?.total_bets || 0}</b> | Acierto: <b>${winRate}%</b>\n• Apostado: <b>${fmtMoney(staked)}</b>\n• Retorno bruto: <b>${fmtMoney(ret)}</b>\n• Neto: <b>${net >= 0 ? `+${fmtMoney(net)}` : fmtMoney(net)} fichas</b>`,
+    mainUserKeyboard()
   );
 }
 
@@ -259,21 +530,13 @@ async function showAdminUserProfile(env, db, chatId, targetQuery) {
   const u = /^\d+$/.test(q)
     ? await db.prepare(`SELECT user_id, username, balance FROM users WHERE user_id=?1`).bind(q).first()
     : await db.prepare(`SELECT user_id, username, balance FROM users WHERE LOWER(username)=LOWER(?1)`).bind(q.startsWith("@") ? q : `@${q}`).first();
-  if (!u) {
-    await sendText(env, chatId, "⚠️ Usuario no encontrado. Que envíe /start o pon su ID numérico.");
-    return;
-  }
-  const acc = (await getWithdrawAccount(db, u.user_id)) || "Sin cuenta registrada";
+  if (!u) { await sendText(env, chatId, "⚠️ Usuario no encontrado."); return; }
+  const acc = (await getWithdrawAccount(db, u.user_id)) || "Sin cuenta";
   await sendText(
     env,
     chatId,
-    `👤 <b>PERFIL USUARIO</b>\n• Usuario: <b>${escapeHtml(u.username || u.user_id)}</b>\n• ID: <code>${u.user_id}</code>\n• Saldo: <b>${fmtMoney(u.balance)} fichas</b>\n• Cuenta retiro: <code>${escapeHtml(acc)}</code>`,
-    {
-      inline_keyboard: [
-        [{ text: "💎 Ajustar fichas", callback_data: `adm:setbal_id:${u.user_id}` }],
-        [{ text: "🛠 Panel Admin", callback_data: "adm:home" }],
-      ],
-    }
+    `👤 <b>PERFIL</b>\n• ${escapeHtml(u.username || u.user_id)} (<code>${u.user_id}</code>)\n• Saldo: <b>${fmtMoney(u.balance)}</b>\n• Retiro: <code>${escapeHtml(acc)}</code>`,
+    { inline_keyboard: [[{ text: "💎 Ajustar saldo", callback_data: `adm:setbal_id:${u.user_id}` }], [{ text: "🛠 Admin", callback_data: "adm:home" }]] }
   );
 }
 
@@ -282,9 +545,11 @@ async function showMainMenu(env, db, chatId, userId, username) {
   const draft = await getDraft(db, userId);
   const items = Array.isArray(draft.items) ? draft.items : [];
   const odd = calcCombinedOdd(items);
-  await sendText(env, chatId,
+  await sendText(
+    env,
+    chatId,
     `🏆 <b>SPORTPICKS BOT</b>\n👤 ${escapeHtml(user.username)}\n💰 Saldo: <b>${fmtMoney(user.balance)} fichas</b>\n` +
-    `🎟 Boleto: <b>${items.length} sel.</b>` + (items.length ? ` | Cuota: <b>@${fmtOdd(odd)}</b>` : "") + `\n\nElige opción:`,
+      `🎟 Boleto: <b>${items.length} sel.</b>` + (items.length ? ` | Cuota: <b>@${fmtOdd(odd)}</b>` : ""),
     mainUserKeyboard()
   );
 }
@@ -296,18 +561,20 @@ async function showBetBuilder(env, db, chatId, userId, username, parentId = 0) {
   const children = await getChildNodes(db, parentId);
   const items = Array.isArray(draft.items) ? draft.items : [];
   const mode = draft.mode === "combo" ? "combo" : "simple";
+  const minComboRow = await getSettingRow(db, "min_combo_legs", "3", 1);
+  const minCombo = minComboRow.enabled ? Number(minComboRow.value || 3) : 1;
   const totalOdd = calcCombinedOdd(items);
+  const conflicts = detectConflicts(items);
 
-  let txt = `🎯 <b>CREAR APUESTA</b>\n💰 Saldo: <b>${fmtMoney(user.balance)} fichas</b>\n🔀 Modo: <b>${mode === "combo" ? "Combinada" : "Simple"}</b>\n`;
-  if (current) txt += `📌 Sección: <b>${escapeHtml(current.title)}</b>\n`;
+  let txt = `🎯 <b>CREAR APUESTA</b>\n💰 Saldo: <b>${fmtMoney(user.balance)}</b> | Modo: <b>${mode === "combo" ? `Combinada (mín. ${minCombo})` : "Simple"}</b>\n`;
+  if (current) txt += `📌 <b>${escapeHtml(current.title)}</b>\n`;
   if (!items.length) {
-    txt += `🎟 Boleto vacío. Toca una cuota para añadirla.\n`;
+    txt += `🎟 Boleto vacío.\n`;
   } else {
     txt += `\n<b>🎟 Selecciones (${items.length}):</b>\n`;
     items.forEach((it, i) => { txt += `${i + 1}. ${escapeHtml(it.title)} — <b>@${fmtOdd(it.odd)}</b>\n`; });
-    txt += mode === "combo"
-      ? `📈 Cuota combinada: <b>@${fmtOdd(totalOdd)}</b>\n`
-      : `📌 Cuota simple: <b>@${fmtOdd(items[items.length - 1].odd)}</b>\n`;
+    txt += mode === "combo" ? `📈 Cuota: <b>@${fmtOdd(totalOdd)}</b>\n` : `📌 Cuota: <b>@${fmtOdd(items[items.length - 1].odd)}</b>\n`;
+    if (conflicts.length) txt += `⚠️ ${conflicts.join(" ")}\n`;
   }
 
   const rows = [];
@@ -328,7 +595,7 @@ async function showBetBuilder(env, db, chatId, userId, username, parentId = 0) {
   }
   rows.push(current
     ? [{ text: "⬅️ Atrás", callback_data: `menu:bet:${current.parent_id || 0}` }, { text: "🏠 Menú", callback_data: "menu:home" }]
-    : [{ text: "🏠 Menú principal", callback_data: "menu:home" }]
+    : [{ text: "🏠 Menú", callback_data: "menu:home" }]
   );
   await sendPhotoOrText(env, chatId, current?.photo_file_id || null, txt, { inline_keyboard: rows });
 }
@@ -337,28 +604,33 @@ async function showBalanceScreen(env, db, chatId, userId, username) {
   const user = await ensureUser(db, userId, username);
   const p = await db.prepare(
     `SELECT COUNT(*) AS cnt, COALESCE(SUM(stake),0) AS staked, COALESCE(SUM(potential_win),0) AS pot
-     FROM bets WHERE user_id=?1 AND status='pending'`
+     FROM bets WHERE user_id=?1 AND status IN ('pending','review')`
   ).bind(String(userId)).first();
-  await sendText(env, chatId,
-    `💰 <b>TU SALDO</b>\n\n👤 ${escapeHtml(user.username)}\n💵 Disponible: <b>${fmtMoney(user.balance)} fichas</b>\n` +
-    `⏳ Pendiente: <b>${fmtMoney(p?.staked || 0)} fichas</b> (${p?.cnt || 0} apuestas)\n🏆 Posible ganancia: <b>${fmtMoney(p?.pot || 0)} fichas</b>`,
+  await sendText(
+    env,
+    chatId,
+    `💰 <b>TU SALDO</b>\n👤 ${escapeHtml(user.username)}\n💵 Disponible: <b>${fmtMoney(user.balance)}</b>\n` +
+      `⏳ Pendiente: <b>${fmtMoney(p?.staked || 0)}</b> (${p?.cnt || 0})\n🏆 Retorno bruto posible: <b>${fmtMoney(p?.pot || 0)}</b>`,
     { inline_keyboard: [
       [{ text: "➕ Depósito", callback_data: "menu:deposit" }, { text: "➖ Retirada", callback_data: "menu:withdraw" }],
-      [{ text: "💸 Transferencias", callback_data: "menu:transfer" }],
-      [{ text: "🏠 Menú principal", callback_data: "menu:home" }],
+      [{ text: "🏠 Menú", callback_data: "menu:home" }],
     ]}
   );
 }
 
 async function showAdminPanel(env, db, chatId, adminId) {
-  if (!isAdmin(adminId, env)) { await sendText(env, chatId, "⛔ Sin permisos de admin."); return; }
+  if (!isAdmin(adminId, env)) { await sendText(env, chatId, "⛔ Sin permisos."); return; }
   await clearAdminState(db, adminId);
+  const maint = await isMaintenanceOn(db);
   const u = await db.prepare(`SELECT COUNT(*) AS c FROM users`).first();
-  const n = await db.prepare(`SELECT COUNT(*) AS c FROM nodes`).first();
   const b = await db.prepare(`SELECT COUNT(*) AS c FROM bets WHERE status='pending'`).first();
-  await sendText(env, chatId,
-    `🛠 <b>PANEL ADMIN</b>\n\n👥 Usuarios: <b>${u?.c || 0}</b> | 🧩 Botones: <b>${n?.c || 0}</b> | ⏳ Pendientes: <b>${b?.c || 0}</b>`,
-    adminMainKeyboard()
+  const r = await db.prepare(`SELECT COUNT(*) AS c FROM bets WHERE status='review'`).first();
+  await sendText(
+    env,
+    chatId,
+    `🛠 <b>PANEL ADMIN</b> | Mantenimiento: <b>${maint ? "🔴 ON" : "🟢 OFF"}</b>\n` +
+      `👥 Usuarios: <b>${u?.c || 0}</b> | ⏳ Pendientes: <b>${b?.c || 0}</b> | 🕵️ Revisión: <b>${r?.c || 0}</b>`,
+    adminMainKeyboard(maint)
   );
 }
 
@@ -366,13 +638,7 @@ async function showAdminNodes(env, db, chatId, adminId, parentId = 0) {
   if (!isAdmin(adminId, env)) return;
   const current = await getNodeById(db, parentId);
   const children = await getChildNodes(db, parentId);
-  let txt = `🧩 <b>BOTONES Y CUOTAS</b>\n`;
-  if (current) {
-    txt += `📍 <b>${escapeHtml(current.title)}</b> (ID <code>${current.id}</code>) | Cuota: <b>@${fmtOdd(current.odd)}</b> | ` +
-           `${Number(current.is_open) === 1 ? "Abierto" : "Cerrado"} | Foto: ${current.photo_file_id ? "✅" : "❌"}\n`;
-  } else {
-    txt += `📍 <b>Raíz</b>\n`;
-  }
+  let txt = `🧩 <b>BOTONES Y CUOTAS</b>\n` + (current ? `📍 <b>${escapeHtml(current.title)}</b> (@${fmtOdd(current.odd)})\n` : `📍 <b>Raíz</b>\n`);
   const rows = children.map((ch) => [{
     text: `${ch.node_type === "pick" ? `⚡ [@${fmtOdd(ch.odd)}]` : "📁"} ${ch.title}${Number(ch.is_open) === 1 ? "" : " 🔒"}`,
     callback_data: `adm:node:${ch.id}`,
@@ -384,19 +650,16 @@ async function showAdminNodes(env, db, chatId, adminId, parentId = 0) {
   if (current) {
     rows.push([
       { text: "✏️ Renombrar", callback_data: `adm:rename:${current.id}` },
-      { text: "💹 Cambiar cuota", callback_data: `adm:setodd:${current.id}` },
+      { text: "💹 Cuota", callback_data: `adm:setodd:${current.id}` },
     ]);
     rows.push([
-      { text: "🖼 Subir foto", callback_data: `adm:setphoto:${current.id}` },
-      { text: "🗑 Quitar foto", callback_data: `adm:delphoto:${current.id}` },
-    ]);
-    rows.push([
+      { text: "🖼 Foto", callback_data: `adm:setphoto:${current.id}` },
       { text: Number(current.is_open) === 1 ? "🔒 Cerrar" : "🔓 Abrir", callback_data: `adm:toggle:${current.id}` },
-      { text: "❌ Eliminar", callback_data: `adm:delnode:${current.id}` },
     ]);
+    rows.push([{ text: "❌ Confirmar borrar", callback_data: `adm:confirm_delnode:${current.id}` }]);
     rows.push([{ text: "⬅️ Subir", callback_data: `adm:nodes:${current.parent_id || 0}` }]);
   }
-  rows.push([{ text: "🛠 Panel Admin", callback_data: "adm:home" }]);
+  rows.push([{ text: "🛠 Admin", callback_data: "adm:home" }]);
   await sendText(env, chatId, txt, { inline_keyboard: rows });
 }
 
@@ -407,15 +670,22 @@ async function handleTextMessage(env, db, msg) {
   const text = (msg.text || "").trim();
   await ensureUser(db, userId, username);
 
-  if (text.startsWith("/start")) { await clearAdminState(db, userId); await showMainMenu(env, db, chatId, userId, username); return; }
   if (text.startsWith("/admin")) { await showAdminPanel(env, db, chatId, userId); return; }
+
+  const maint = await isMaintenanceOn(db);
+  if (maint && !isAdmin(userId, env)) {
+    await sendText(env, chatId, "🛠 El bot está en mantenimiento. Inténtalo más tarde.");
+    return;
+  }
+
+  if (text.startsWith("/start")) { await clearAdminState(db, userId); await showMainMenu(env, db, chatId, userId, username); return; }
 
   if (isAdmin(userId, env)) {
     const st = await getAdminState(db, userId);
     if (st?.step === "edit_deposit") {
-      await setSetting(db, "deposit_text", text);
+      await setSetting(db, "deposit_text", text, 1);
       await clearAdminState(db, userId);
-      await sendText(env, chatId, `✅ Depósito actualizado:\n\n${escapeHtml(text)}`, adminMainKeyboard());
+      await sendText(env, chatId, "✅ Depósito actualizado.", adminMainKeyboard(maint));
       return;
     }
     if (st?.step === "lookup_user") {
@@ -429,79 +699,151 @@ async function handleTextMessage(env, db, msg) {
       await db.prepare(`INSERT INTO nodes (parent_id, title, node_type, odd, photo_file_id, is_open) VALUES (?1,?2,?3,?4,NULL,1)`)
         .bind(parentVal, text, nodeType, nodeType === "pick" ? DEFAULT_ODD : 1.0).run();
       await clearAdminState(db, userId);
-      await sendText(env, chatId, `✅ Creado: <b>${escapeHtml(text)}</b>`);
       await showAdminNodes(env, db, chatId, userId, Number(st.parentId) || 0);
       return;
     }
     if (st?.step === "rename_node") {
       await db.prepare(`UPDATE nodes SET title=?1 WHERE id=?2`).bind(text, Number(st.nodeId)).run();
       await clearAdminState(db, userId);
-      await sendText(env, chatId, `✅ Renombrado a <b>${escapeHtml(text)}</b>`);
       await showAdminNodes(env, db, chatId, userId, Number(st.nodeId));
       return;
     }
     if (st?.step === "set_odd") {
       const odd = Number(text.replace(",", "."));
-      if (!Number.isFinite(odd) || odd <= 1) { await sendText(env, chatId, "⚠️ Cuota > 1 (ej. <code>1.90</code>):"); return; }
+      if (!Number.isFinite(odd) || odd <= 1) { await sendText(env, chatId, "⚠️ Cuota > 1:"); return; }
       await db.prepare(`UPDATE nodes SET odd=?1, node_type='pick' WHERE id=?2`).bind(roundOdd(odd), Number(st.nodeId)).run();
       await clearAdminState(db, userId);
-      await sendText(env, chatId, `✅ Cuota: <b>@${fmtOdd(odd)}</b>`);
       await showAdminNodes(env, db, chatId, userId, Number(st.nodeId));
+      return;
+    }
+    if (st?.step === "set_setting_val") {
+      await setSetting(db, st.key, text, 1);
+      await clearAdminState(db, userId);
+      await sendText(env, chatId, `✅ <code>${escapeHtml(st.key)}</code> = <b>${escapeHtml(text)}</b>`, adminMainKeyboard(maint));
       return;
     }
     if (st?.step === "setbal_target") {
       const u = /^\d+$/.test(text)
         ? await db.prepare(`SELECT user_id, username, balance FROM users WHERE user_id=?1`).bind(text).first()
         : await db.prepare(`SELECT user_id, username, balance FROM users WHERE LOWER(username)=LOWER(?1)`).bind(text.startsWith("@") ? text : `@${text}`).first();
-      if (!u) { await sendText(env, chatId, "⚠️ Usuario no encontrado. Que envíe /start o pon su ID numérico."); return; }
+      if (!u) { await sendText(env, chatId, "⚠️ Usuario no encontrado."); return; }
       await setAdminState(db, userId, { step: "setbal_amount", targetUserId: String(u.user_id) });
-      await sendText(env, chatId, `💎 <b>${escapeHtml(u.username || u.user_id)}</b> (Saldo: <b>${fmtMoney(u.balance)}</b>)\nEscribe fichas a sumar (o <code>-20</code> para restar):`);
+      await sendText(env, chatId, `💎 <b>${escapeHtml(u.username || u.user_id)}</b> (Saldo: <b>${fmtMoney(u.balance)}</b>)\nEscribe delta (ej. <code>500</code> o <code>-100</code>):`);
       return;
     }
     if (st?.step === "setbal_amount") {
       const delta = Number(text.replace(",", "."));
       if (!Number.isFinite(delta) || delta === 0) { await sendText(env, chatId, "⚠️ Número distinto de 0:"); return; }
+      await setAdminState(db, userId, { step: "setbal_reason", targetUserId: String(st.targetUserId), delta });
+      await sendText(env, chatId, "📝 Motivo obligatorio del ajuste de saldo:");
+      return;
+    }
+    if (st?.step === "setbal_reason") {
+      if (text.length < 2) { await sendText(env, chatId, "⚠️ Escribe un motivo:"); return; }
       const u = await db.prepare(`SELECT user_id, username, balance FROM users WHERE user_id=?1`).bind(String(st.targetUserId)).first();
       if (!u) { await clearAdminState(db, userId); return; }
+      const delta = roundMoney(st.delta);
       const newBal = Math.max(0, roundMoney(Number(u.balance || 0) + delta));
       await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(newBal, String(u.user_id)).run();
+      await writeLedger(db, {
+        userId: u.user_id,
+        refType: "admin_adj",
+        refId: `adm_${userId}_${Date.now()}`,
+        deltaBalance: roundMoney(newBal - Number(u.balance || 0)),
+        stakeAmount: 0,
+        grossAmount: Math.max(0, delta),
+        netProfit: delta,
+        note: `admin:${userId}:${text}`,
+      });
       await clearAdminState(db, userId);
-      await sendText(env, chatId, `✅ Nuevo saldo de <b>${escapeHtml(u.username || u.user_id)}</b>: <b>${fmtMoney(newBal)} fichas</b>`, adminMainKeyboard());
-      try { await sendText(env, Number(u.user_id), `💎 Ajuste de saldo (${delta > 0 ? `+${fmtMoney(delta)}` : fmtMoney(delta)}): ahora tienes <b>${fmtMoney(newBal)} fichas</b>.`); } catch {}
+      await sendText(env, chatId, `✅ Saldo de <b>${escapeHtml(u.username || u.user_id)}</b>: <b>${fmtMoney(newBal)}</b>`, adminMainKeyboard(maint));
+      try { await sendText(env, Number(u.user_id), `💎 Ajuste de saldo (${delta > 0 ? `+${fmtMoney(delta)}` : fmtMoney(delta)}): <b>${fmtMoney(newBal)} fichas</b>.`); } catch {}
       return;
     }
   }
 
   const draft = await getDraft(db, userId);
   if (draft.mode === "awaiting_withdraw_account") {
-    if (text.length < 2) { await sendText(env, chatId, "⚠️ Escribe una cuenta válida:"); return; }
     await setWithdrawAccount(db, userId, text);
     await saveDraft(db, userId, { ...draft, mode: "simple", withdrawAccount: text });
-    await sendText(env, chatId, `✅ Cuenta de retiro guardada: <code>${escapeHtml(text)}</code>`);
     await showWithdrawScreen(env, db, chatId, userId, username);
     return;
   }
 
   if (draft.mode === "awaiting_stake") {
-    const stake = Number(text.replace(",", "."));
-    const u = await ensureUser(db, userId, username);
+    const stake = roundMoney(Number(text.replace(",", ".")));
     if (!Number.isFinite(stake) || stake <= 0) { await sendText(env, chatId, "⚠️ Importe > 0:"); return; }
-    if (stake > u.balance) { await sendText(env, chatId, `❌ Saldo insuficiente (tienes <b>${fmtMoney(u.balance)}</b>).`); return; }
     const items = Array.isArray(draft.items) ? draft.items : [];
     if (!items.length) { await saveDraft(db, userId, { mode: "simple", items: [] }); await showMainMenu(env, db, chatId, userId, username); return; }
+
     const isCombo = draft.prevMode === "combo" && items.length > 1;
+    const minComboRow = await getSettingRow(db, "min_combo_legs", "3", 1);
+    const maxSingleRow = await getSettingRow(db, "max_single_bet", "50000", 1);
+    const maxComboRow = await getSettingRow(db, "max_combo_bet", "20000", 1);
+
+    if (isCombo && minComboRow.enabled && items.length < Number(minComboRow.value || 3)) {
+      await sendText(env, chatId, `⚠️ Mínimo de combinada: <b>${minComboRow.value}</b> selecciones.`);
+      return;
+    }
+    if (isCombo && maxComboRow.enabled && stake > Number(maxComboRow.value || 20000)) {
+      await sendText(env, chatId, `⚠️ Máximo combinada: <b>${fmtMoney(maxComboRow.value)} fichas</b>.`);
+      return;
+    }
+    if (!isCombo && maxSingleRow.enabled && stake > Number(maxSingleRow.value || 50000)) {
+      await sendText(env, chatId, `⚠️ Máximo sencilla: <b>${fmtMoney(maxSingleRow.value)} fichas</b>.`);
+      return;
+    }
+
     const betItems = isCombo ? items : [items[items.length - 1]];
     const totalOdd = calcCombinedOdd(betItems);
     const pot = roundMoney(stake * totalOdd);
-    const rem = roundMoney(u.balance - stake);
-    await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(rem, userId).run();
-    await db.prepare(`INSERT INTO bets (user_id, selections_json, stake, total_odd, potential_win, status, created_at) VALUES (?1,?2,?3,?4,?5,'pending',?6)`)
-      .bind(userId, JSON.stringify({ type: isCombo ? "combo" : "simple", items: betItems }), stake, totalOdd, pot, new Date().toISOString()).run();
+
+    const debit = await db.prepare(
+      `UPDATE users SET balance = ROUND(balance - ?1, 2) WHERE user_id=?2 AND balance >= ?1`
+    ).bind(stake, userId).run();
+    if (!debit?.meta?.changes) {
+      await sendText(env, chatId, "❌ Saldo insuficiente.");
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const ins = await db.prepare(
+      `INSERT INTO bets (user_id, selections_json, stake, total_odd, potential_win, status, created_at)
+       VALUES (?1,?2,?3,?4,?5,'pending',?6)`
+    ).bind(userId, JSON.stringify({ type: isCombo ? "combo" : "simple", items: betItems }), stake, totalOdd, pot, now).run();
+    const betId = Number(ins?.meta?.last_row_id || 0);
+
+    for (const it of betItems) {
+      await db.prepare(
+        `INSERT INTO ticket_legs (bet_id, sport, match_id, market_type, metric_key, selection, odd, status, created_at)
+         VALUES (?1,'general',?2,'pick','default',?3,?4,'pending',?5)`
+      ).bind(betId, String(it.parentId || it.id || ""), String(it.title), Number(it.odd || 1), now).run().catch(() => {});
+    }
+
+    await writeLedger(db, {
+      userId,
+      refType: "bet",
+      refId: String(betId),
+      deltaBalance: -stake,
+      stakeAmount: stake,
+      grossAmount: 0,
+      netProfit: -stake,
+      note: isCombo ? "combo_stake" : "simple_stake",
+    });
+
+    const user = await ensureUser(db, userId, username);
+    const ticketMsgId = await publishTicketToChannel(env, betId, user, betItems, stake, totalOdd, pot, isCombo).catch(() => null);
+    if (ticketMsgId) {
+      await db.prepare(`UPDATE bets SET ticket_msg_id=?1 WHERE id=?2`).bind(ticketMsgId, betId).run().catch(() => {});
+    }
+
     await saveDraft(db, userId, { ...draft, mode: draft.prevMode === "combo" ? "combo" : "simple", items: [] });
-    await sendText(env, chatId,
-      `✅ <b>APUESTA (${isCombo ? "COMBINADA" : "SIMPLE"})</b>\n` +
-      betItems.map((x, i) => `${i + 1}. ${escapeHtml(x.title)} (@${fmtOdd(x.odd)})`).join("\n") +
-      `\n💵 Stake: <b>${fmtMoney(stake)}</b> | Cuota: <b>@${fmtOdd(totalOdd)}</b>\n🏆 Posible ganancia: <b>${fmtMoney(pot)} fichas</b>\n💰 Saldo restante: <b>${fmtMoney(rem)} fichas</b>`,
+    await sendText(
+      env,
+      chatId,
+      `✅ <b>APUESTA #${betId} (${isCombo ? "COMBINADA" : "SIMPLE"})</b>\n` +
+        betItems.map((x, i) => `${i + 1}. ${escapeHtml(x.title)} (@${fmtOdd(x.odd)})`).join("\n") +
+        `\n💵 Stake: <b>${fmtMoney(stake)}</b> @<b>${fmtOdd(totalOdd)}</b>\n🏆 Retorno bruto: <b>${fmtMoney(pot)}</b>\n💰 Saldo: <b>${fmtMoney(user.balance)}</b>`,
       mainUserKeyboard()
     );
     return;
@@ -511,59 +853,45 @@ async function handleTextMessage(env, db, msg) {
     const rec = /^\d+$/.test(text)
       ? await db.prepare(`SELECT user_id, username, balance FROM users WHERE user_id=?1`).bind(text).first()
       : await db.prepare(`SELECT user_id, username, balance FROM users WHERE LOWER(username)=LOWER(?1)`).bind(text.startsWith("@") ? text : `@${text}`).first();
-    if (!rec) { await sendText(env, chatId, "⚠️ No encontrado. Debe haber usado /start. Escribe @usuario o ID:"); return; }
-    if (String(rec.user_id) === userId) { await sendText(env, chatId, "⚠️ No puedes enviarte a ti mismo:"); return; }
+    if (!rec || String(rec.user_id) === userId) { await sendText(env, chatId, "⚠️ Destino no válido:"); return; }
     await saveDraft(db, userId, { ...draft, mode: "awaiting_transfer_amount", transferToId: String(rec.user_id), transferToName: rec.username || `ID ${rec.user_id}` });
-    await sendText(env, chatId, `💸 Destinatario: <b>${escapeHtml(rec.username || rec.user_id)}</b>\n¿Cuántas fichas transferir?`);
+    await sendText(env, chatId, `💸 Destino: <b>${escapeHtml(rec.username || rec.user_id)}</b>. ¿Cuántas fichas?`);
     return;
   }
 
   if (draft.mode === "awaiting_transfer_amount") {
-    const amt = Number(text.replace(",", "."));
-    const sender = await ensureUser(db, userId, username);
+    const amt = roundMoney(Number(text.replace(",", ".")));
     if (!Number.isFinite(amt) || amt <= 0) { await sendText(env, chatId, "⚠️ Cantidad > 0:"); return; }
-    if (amt > sender.balance) { await sendText(env, chatId, `❌ Saldo insuficiente (tienes <b>${fmtMoney(sender.balance)}</b>).`); return; }
+    const debit = await db.prepare(`UPDATE users SET balance = ROUND(balance - ?1, 2) WHERE user_id=?2 AND balance >= ?1`).bind(amt, userId).run();
+    if (!debit?.meta?.changes) { await sendText(env, chatId, "❌ Saldo insuficiente."); return; }
     const toId = String(draft.transferToId);
-    const rec = await ensureUser(db, toId, null);
-    const newS = roundMoney(sender.balance - amt);
-    const newR = roundMoney(rec.balance + amt);
-    await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(newS, userId).run();
-    await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(newR, toId).run();
+    await ensureUser(db, toId, null);
+    await db.prepare(`UPDATE users SET balance = ROUND(balance + ?1, 2) WHERE user_id=?2`).bind(amt, toId).run();
+    await writeLedger(db, { userId, refType: "transfer_out", refId: toId, deltaBalance: -amt, note: `to:${toId}` });
+    await writeLedger(db, { userId: toId, refType: "transfer_in", refId: userId, deltaBalance: amt, note: `from:${userId}` });
     await saveDraft(db, userId, { ...draft, mode: "simple", items: [] });
-    await sendText(env, chatId, `✅ Enviaste <b>${fmtMoney(amt)} fichas</b> a <b>${escapeHtml(draft.transferToName)}</b>.\n💰 Nuevo saldo: <b>${fmtMoney(newS)} fichas</b>`, mainUserKeyboard());
-    try { await sendText(env, Number(toId), `💸 Recibiste <b>${fmtMoney(amt)} fichas</b> de <b>${escapeHtml(sender.username)}</b>.\n💰 Nuevo saldo: <b>${fmtMoney(newR)} fichas</b>`); } catch {}
+    const sender = await ensureUser(db, userId, username);
+    await sendText(env, chatId, `✅ Enviaste <b>${fmtMoney(amt)}</b>. Saldo: <b>${fmtMoney(sender.balance)}</b>`, mainUserKeyboard());
+    try { await sendText(env, Number(toId), `💸 Recibiste <b>${fmtMoney(amt)} fichas</b> de <b>${escapeHtml(sender.username)}</b>.`); } catch {}
     return;
   }
 
   if (draft.mode === "awaiting_withdraw_amount") {
-    const amt = Number(text.replace(",", "."));
-    const u = await ensureUser(db, userId, username);
+    const amt = roundMoney(Number(text.replace(",", ".")));
     const acc = await getWithdrawAccount(db, userId);
-    if (!acc) {
-      await saveDraft(db, userId, { ...draft, mode: "awaiting_withdraw_account" });
-      await sendText(env, chatId, "⚠️ Primero escribe tu <b># de cuenta de fichas</b> para retiradas:");
-      return;
-    }
-    if (!Number.isFinite(amt) || amt <= 0) { await sendText(env, chatId, "⚠️ Cantidad > 0:"); return; }
-    if (amt > u.balance) { await sendText(env, chatId, `❌ Máximo disponible: <b>${fmtMoney(u.balance)}</b>.`); return; }
-    const newBal = roundMoney(u.balance - amt);
-    await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(newBal, userId).run();
+    if (!Number.isFinite(amt) || amt <= 0 || !acc) { await sendText(env, chatId, "⚠️ Cantidad o cuenta inválida."); return; }
+    const debit = await db.prepare(`UPDATE users SET balance = ROUND(balance - ?1, 2) WHERE user_id=?2 AND balance >= ?1`).bind(amt, userId).run();
+    if (!debit?.meta?.changes) { await sendText(env, chatId, "❌ Saldo insuficiente."); return; }
     const wdId = await createWithdrawalRecord(db, userId, amt, acc);
+    await writeLedger(db, { userId, refType: "withdraw", refId: String(wdId), deltaBalance: -amt, note: `wd:${acc}` });
     await saveDraft(db, userId, { ...draft, mode: "simple", items: [] });
-    await sendText(env, chatId, `✅ Ticket <b>#${wdId}</b> creado por <b>${fmtMoney(amt)} fichas</b> a <code>${escapeHtml(acc)}</code>.\n💰 Nuevo saldo: <b>${fmtMoney(newBal)} fichas</b>`, mainUserKeyboard());
+    const u = await ensureUser(db, userId, username);
+    await sendText(env, chatId, `✅ Retirada #${wdId} por <b>${fmtMoney(amt)}</b>. Saldo: <b>${fmtMoney(u.balance)}</b>`, mainUserKeyboard());
     for (const aid of parseAdminIds(env)) {
       try {
-        await sendText(
-          env,
-          Number(aid),
-          `🎫 <b>TICKET RETIRADA #${wdId}</b>\n👤 Usuario: <b>${escapeHtml(u.username)}</b> (<code>${userId}</code>)\n💵 Cifra: <b>${fmtMoney(amt)} fichas</b>\n🏦 Cuenta: <code>${escapeHtml(acc)}</code>\n💰 Resto: <b>${fmtMoney(newBal)}</b>`,
-          {
-            inline_keyboard: [[
-              { text: "✅ Pagada", callback_data: `adm:wd_paid:${wdId}` },
-              { text: "↩️ Reembolsar", callback_data: `adm:wd_refund:${wdId}` },
-            ]],
-          }
-        );
+        await sendText(env, Number(aid), `🎫 <b>RETIRADA #${wdId}</b>\n👤 ${escapeHtml(u.username)} (<code>${userId}</code>)\n💵 <b>${fmtMoney(amt)}</b> → <code>${escapeHtml(acc)}</code>`, {
+          inline_keyboard: [[{ text: "✅ Pagada", callback_data: `adm:wd_paid:${wdId}` }, { text: "↩️ Reembolsar", callback_data: `adm:wd_refund:${wdId}` }]],
+        });
       } catch {}
     }
     return;
@@ -580,7 +908,6 @@ async function handlePhotoMessage(env, db, msg) {
     const fileId = msg.photo[msg.photo.length - 1].file_id;
     await db.prepare(`UPDATE nodes SET photo_file_id=?1 WHERE id=?2`).bind(fileId, Number(st.nodeId)).run();
     await clearAdminState(db, userId);
-    await sendText(env, msg.chat.id, "✅ Foto guardada.");
     await showAdminNodes(env, db, msg.chat.id, userId, Number(st.nodeId));
   }
 }
@@ -593,55 +920,69 @@ async function handleCallbackQuery(env, db, cq) {
   const data = cq.data || "";
   await ensureUser(db, userId, username);
 
+  const maint = await isMaintenanceOn(db);
+  if (maint && !isAdmin(userId, env) && !data.startsWith("adm:")) {
+    await answerCb(env, cqId, "Bot en mantenimiento.", true);
+    return;
+  }
+
   if (data === "noop") { await answerCb(env, cqId, "Cerrado."); return; }
   if (data === "menu:home") { await answerCb(env, cqId); await showMainMenu(env, db, chatId, userId, username); return; }
   if (data.startsWith("menu:bet:")) { await answerCb(env, cqId); await showBetBuilder(env, db, chatId, userId, username, Number(data.split(":")[2] || 0)); return; }
+  if (data === "menu:casino") { await answerCb(env, cqId); await showCasinoScreen(env, db, chatId, userId, username); return; }
+  if (data.startsWith("casino:spin:")) { await answerCb(env, cqId); await playCasinoSpin(env, db, chatId, userId, username, Number(data.split(":")[2] || 0)); return; }
   if (data === "menu:balance") { await answerCb(env, cqId); await showBalanceScreen(env, db, chatId, userId, username); return; }
+  if (data === "menu:stats") { await answerCb(env, cqId); await showStatsScreen(env, db, chatId, userId, username); return; }
   if (data === "menu:deposit") { await answerCb(env, cqId); await showDepositScreen(env, db, chatId, userId); return; }
   if (data === "menu:withdraw") { await answerCb(env, cqId); await showWithdrawScreen(env, db, chatId, userId, username); return; }
   if (data === "wd:change_acc") {
     const d = await getDraft(db, userId);
     await saveDraft(db, userId, { ...d, mode: "awaiting_withdraw_account" });
     await answerCb(env, cqId);
-    await sendText(env, chatId, "✏️ Escribe tu nuevo <b># de cuenta de fichas</b> para retiradas:");
+    await sendText(env, chatId, "✏️ Nueva cuenta de retiro:");
     return;
   }
   if (data === "wd:ask_amount") {
-    const u = await ensureUser(db, userId, username);
-    if (u.balance <= 0) { await answerCb(env, cqId, "Sin saldo.", true); return; }
     const d = await getDraft(db, userId);
     await saveDraft(db, userId, { ...d, mode: "awaiting_withdraw_amount" });
     await answerCb(env, cqId);
-    await sendText(env, chatId, `💵 Saldo: <b>${fmtMoney(u.balance)} fichas</b>\nEscribe la cifra que deseas retirar:`);
+    await sendText(env, chatId, "💵 Cifra a retirar:");
     return;
   }
   if (data === "menu:transfer") {
-    const u = await ensureUser(db, userId, username);
-    if (u.balance <= 0) { await answerCb(env, cqId, "Sin saldo.", true); return; }
     const d = await getDraft(db, userId);
     await saveDraft(db, userId, { ...d, mode: "awaiting_transfer_target" });
     await answerCb(env, cqId);
-    await sendText(env, chatId, `💸 Saldo: <b>${fmtMoney(u.balance)} fichas</b>\nEscribe @usuario o ID de destino:`);
+    await sendText(env, chatId, "💸 @usuario o ID destino:");
     return;
   }
-  if (data === "menu:mybets") {
+  if (data.startsWith("menu:mybets:")) {
     await answerCb(env, cqId);
-    const rows = (await db.prepare(`SELECT * FROM bets WHERE user_id=?1 ORDER BY id DESC LIMIT 6`).bind(userId).all()).results || [];
-    if (!rows.length) { await sendText(env, chatId, "📜 Sin apuestas aún.", mainUserKeyboard()); return; }
-    const out = rows.map((b) => `#${b.id} [<b>${String(b.status).toUpperCase()}</b>] Stake: <b>${fmtMoney(b.stake)}</b> @<b>${fmtOdd(b.total_odd)}</b> → Posible: <b>${fmtMoney(b.potential_win)}</b>`).join("\n");
-    await sendText(env, chatId, `📜 <b>MIS APUESTAS</b>\n\n${out}`, mainUserKeyboard());
+    const filter = data.split(":")[2] || "all";
+    const rows = filter === "all"
+      ? (await db.prepare(`SELECT * FROM bets WHERE user_id=?1 ORDER BY id DESC LIMIT 8`).bind(userId).all()).results || []
+      : (await db.prepare(`SELECT * FROM bets WHERE user_id=?1 AND status=?2 ORDER BY id DESC LIMIT 8`).bind(userId, filter).all()).results || [];
+    const out = rows.length
+      ? rows.map((b) => `#${b.id} [<b>${String(b.status).toUpperCase()}</b>] ${fmtMoney(b.stake)} @${fmtOdd(b.total_odd)} → <b>${fmtMoney(b.potential_win)}</b>`).join("\n")
+      : "Sin apuestas en ese filtro.";
+    await sendText(env, chatId, `📜 <b>MIS APUESTAS (${filter.toUpperCase()})</b>\n\n${out}`, {
+      inline_keyboard: [
+        [{ text: "Todas", callback_data: "menu:mybets:all" }, { text: "Pendientes", callback_data: "menu:mybets:pending" }, { text: "Ganadas", callback_data: "menu:mybets:won" }],
+        [{ text: "🏠 Menú", callback_data: "menu:home" }],
+      ],
+    });
     return;
   }
   if (data.startsWith("pick:add:")) {
     const [, , nid, pid] = data.split(":");
     const node = await getNodeById(db, Number(nid));
-    if (!node || Number(node.is_open) === 0) { await answerCb(env, cqId, "No disponible.", true); return; }
+    if (!node || Number(node.is_open) === 0) { await answerCb(env, cqId, "Cerrado.", true); return; }
     const d = await getDraft(db, userId);
     const mode = d.mode === "combo" ? "combo" : "simple";
-    const item = { id: Number(node.id), title: String(node.title), odd: roundOdd(node.odd || DEFAULT_ODD) };
+    const item = { id: Number(node.id), parentId: Number(node.parent_id || 0), title: String(node.title), odd: roundOdd(node.odd || DEFAULT_ODD) };
     const nextItems = mode === "combo" ? [...(d.items || []), item] : [item];
     await saveDraft(db, userId, { ...d, mode, items: nextItems });
-    await answerCb(env, cqId, `+ ${node.title} (@${fmtOdd(item.odd)})`);
+    await answerCb(env, cqId, `+ ${node.title}`);
     await showBetBuilder(env, db, chatId, userId, username, Number(pid || 0));
     return;
   }
@@ -650,7 +991,7 @@ async function handleCallbackQuery(env, db, cq) {
     const d = await getDraft(db, userId);
     const items = newMode === "simple" && (d.items || []).length > 1 ? [d.items[d.items.length - 1]] : (d.items || []);
     await saveDraft(db, userId, { ...d, mode: newMode === "combo" ? "combo" : "simple", items });
-    await answerCb(env, cqId, `Modo: ${newMode === "combo" ? "Combinada" : "Simple"}`);
+    await answerCb(env, cqId, "Modo actualizado.");
     await showBetBuilder(env, db, chatId, userId, username, Number(pid || 0));
     return;
   }
@@ -658,19 +999,18 @@ async function handleCallbackQuery(env, db, cq) {
     const pid = Number(data.split(":")[2] || 0);
     const d = await getDraft(db, userId);
     await saveDraft(db, userId, { ...d, mode: d.mode === "combo" ? "combo" : "simple", items: [] });
-    await answerCb(env, cqId, "Boleto limpio.");
+    await answerCb(env, cqId, "Limpio.");
     await showBetBuilder(env, db, chatId, userId, username, pid);
     return;
   }
   if (data.startsWith("stake:ask:")) {
     const d = await getDraft(db, userId);
-    const u = await ensureUser(db, userId, username);
-    if (!d.items?.length) { await answerCb(env, cqId, "Añade una cuota primero.", true); return; }
+    if (!d.items?.length) { await answerCb(env, cqId, "Boleto vacío.", true); return; }
     const isCombo = d.mode === "combo" && d.items.length > 1;
     const odd = calcCombinedOdd(isCombo ? d.items : [d.items[d.items.length - 1]]);
     await saveDraft(db, userId, { ...d, mode: "awaiting_stake", prevMode: d.mode === "combo" ? "combo" : "simple", items: d.items });
     await answerCb(env, cqId);
-    await sendText(env, chatId, `💵 Saldo: <b>${fmtMoney(u.balance)}</b> | Cuota: <b>@${fmtOdd(odd)}</b>\nEscribe cuántas fichas apuestas:`);
+    await sendText(env, chatId, `💵 Cuota: <b>@${fmtOdd(odd)}</b>. Escribe tu stake:`);
     return;
   }
 
@@ -678,26 +1018,67 @@ async function handleCallbackQuery(env, db, cq) {
     if (!isAdmin(userId, env)) { await answerCb(env, cqId, "Solo admin.", true); return; }
     const parts = data.split(":");
     if (data === "adm:home") { await answerCb(env, cqId); await showAdminPanel(env, db, chatId, userId); return; }
+    if (data === "adm:maint_toggle") {
+      const next = maint ? "0" : "1";
+      await setSetting(db, "maintenance_mode", next, 1);
+      await answerCb(env, cqId, next === "1" ? "Mantenimiento ON" : "Mantenimiento OFF");
+      await showAdminPanel(env, db, chatId, userId);
+      return;
+    }
+    if (data === "adm:settings") {
+      await answerCb(env, cqId);
+      const rows = (await db.prepare(`SELECT key, value, enabled FROM bot_settings ORDER BY key`).all()).results || [];
+      const kb = rows.map((r) => ([
+        { text: `${Number(r.enabled) ? "🟢" : "⚪"} ${r.key}: ${r.value}`, callback_data: `adm:set_edit:${r.key}` },
+        { text: Number(r.enabled) ? "OFF" : "ON", callback_data: `adm:set_tog:${r.key}` },
+      ]));
+      kb.push([{ text: "🛠 Admin", callback_data: "adm:home" }]);
+      await sendText(env, chatId, "⚙️ <b>REGLAS D1</b> (toca para editar o apagar):", { inline_keyboard: kb });
+      return;
+    }
+    if (data.startsWith("adm:set_edit:")) {
+      const key = parts[2];
+      await setAdminState(db, userId, { step: "set_setting_val", key });
+      await answerCb(env, cqId);
+      await sendText(env, chatId, `✏️ Nuevo valor para <code>${escapeHtml(key)}</code>:`);
+      return;
+    }
+    if (data.startsWith("adm:set_tog:")) {
+      const key = parts[2];
+      const cur = await getSettingRow(db, key, "0", 1);
+      await setSetting(db, key, cur.value, cur.enabled ? 0 : 1);
+      await answerCb(env, cqId, "Actualizado.");
+      await handleCallbackQuery(env, db, { ...cq, data: "adm:settings" });
+      return;
+    }
+    if (data === "adm:metrics") {
+      await answerCb(env, cqId);
+      const day = new Date().toISOString().slice(0, 10);
+      const m = await db.prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(stake),0) AS vol,
+                COALESCE(SUM(CASE WHEN status='won' THEN potential_win WHEN status='void' THEN stake ELSE 0 END),0) AS paid
+         FROM bets WHERE created_at LIKE ?1`
+      ).bind(`${day}%`).first();
+      const net = roundMoney(Number(m?.vol || 0) - Number(m?.paid || 0));
+      await sendText(env, chatId, `📈 <b>MÉTRICAS (${day})</b>\n• Tickets: <b>${m?.cnt || 0}</b>\n• Volumen: <b>${fmtMoney(m?.vol || 0)}</b>\n• Pagado bruto: <b>${fmtMoney(m?.paid || 0)}</b>\n• Neto casa: <b>${fmtMoney(net)}</b>`, adminMainKeyboard(maint));
+      return;
+    }
     if (data === "adm:editdep") {
-      const cur = await getSetting(db, "deposit_text", DEFAULT_DEPOSIT_TEXT);
       await setAdminState(db, userId, { step: "edit_deposit" });
       await answerCb(env, cqId);
-      await sendText(env, chatId, `🏦 Texto actual:\n<code>${escapeHtml(cur)}</code>\n\nEscribe el nuevo texto de depósito:`);
+      await sendText(env, chatId, "🏦 Nuevo texto de depósito:");
       return;
     }
     if (data === "adm:lookup") {
       await setAdminState(db, userId, { step: "lookup_user" });
       await answerCb(env, cqId);
-      await sendText(env, chatId, "🔎 Escribe el # de ID o @usuario:");
+      await sendText(env, chatId, "🔎 @usuario o ID:");
       return;
     }
     if (data.startsWith("adm:setbal_id:")) {
-      const targetId = String(parts[2]);
-      const u = await db.prepare(`SELECT user_id, username, balance FROM users WHERE user_id=?1`).bind(targetId).first();
-      if (!u) { await answerCb(env, cqId, "No encontrado.", true); return; }
-      await setAdminState(db, userId, { step: "setbal_amount", targetUserId: String(u.user_id) });
+      await setAdminState(db, userId, { step: "setbal_amount", targetUserId: String(parts[2]) });
       await answerCb(env, cqId);
-      await sendText(env, chatId, `💎 <b>${escapeHtml(u.username || u.user_id)}</b> (Saldo: <b>${fmtMoney(u.balance)}</b>)\nEscribe fichas a sumar (o <code>-20</code> para restar):`);
+      await sendText(env, chatId, "💎 Delta (ej. <code>500</code> o <code>-100</code>):");
       return;
     }
     if (data.startsWith("adm:wd_paid:")) {
@@ -705,9 +1086,9 @@ async function handleCallbackQuery(env, db, cq) {
       const rec = await getWithdrawalRecord(db, wdId);
       if (!rec || rec.status !== "pending") { await answerCb(env, cqId, "Ya gestionado.", true); return; }
       await updateWithdrawalStatus(db, wdId, "paid");
-      await answerCb(env, cqId, "Marcada como pagada.");
-      await sendText(env, chatId, `✅ Ticket <b>#${wdId}</b> marcado como <b>PAGADA</b>.`);
-      try { await sendText(env, Number(rec.user_id), `✅ Tu retirada <b>#${wdId}</b> de <b>${fmtMoney(rec.amount)} fichas</b> fue enviada a <code>${escapeHtml(rec.account)}</code>.`); } catch {}
+      await answerCb(env, cqId, "Pagada.");
+      await sendText(env, chatId, `✅ Retirada #${wdId} pagada.`);
+      try { await sendText(env, Number(rec.user_id), `✅ Retirada #${wdId} enviada a <code>${escapeHtml(rec.account)}</code>.`); } catch {}
       return;
     }
     if (data.startsWith("adm:wd_refund:")) {
@@ -715,12 +1096,10 @@ async function handleCallbackQuery(env, db, cq) {
       const rec = await getWithdrawalRecord(db, wdId);
       if (!rec || rec.status !== "pending") { await answerCb(env, cqId, "Ya gestionado.", true); return; }
       await updateWithdrawalStatus(db, wdId, "refunded");
-      const u = await db.prepare(`SELECT balance FROM users WHERE user_id=?1`).bind(String(rec.user_id)).first();
-      const newBal = roundMoney(Number(u?.balance || 0) + Number(rec.amount || 0));
-      await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(newBal, String(rec.user_id)).run();
+      await db.prepare(`UPDATE users SET balance = ROUND(balance + ?1, 2) WHERE user_id=?2`).bind(roundMoney(rec.amount || 0), String(rec.user_id)).run();
+      await writeLedger(db, { userId: rec.user_id, refType: "refund", refId: `wd_${wdId}`, deltaBalance: roundMoney(rec.amount || 0), note: "wd_refund" });
       await answerCb(env, cqId, "Reembolsada.");
-      await sendText(env, chatId, `↩️ Ticket <b>#${wdId}</b> reembolsado. Saldo de <code>${rec.user_id}</code>: <b>${fmtMoney(newBal)}</b>.`);
-      try { await sendText(env, Number(rec.user_id), `↩️ Retirada <b>#${wdId}</b> cancelada: se devolvieron <b>${fmtMoney(rec.amount)} fichas</b>. Saldo: <b>${fmtMoney(newBal)}</b>.`); } catch {}
+      try { await sendText(env, Number(rec.user_id), `↩️ Retirada #${wdId} reembolsada.`); } catch {}
       return;
     }
     if (data.startsWith("adm:nodes:")) { await answerCb(env, cqId); await showAdminNodes(env, db, chatId, userId, Number(parts[2] || 0)); return; }
@@ -728,7 +1107,7 @@ async function handleCallbackQuery(env, db, cq) {
     if (data.startsWith("adm:addnode:")) {
       await setAdminState(db, userId, { step: "add_node_title", nodeType: parts[2] === "pick" ? "pick" : "folder", parentId: Number(parts[3] || 0) });
       await answerCb(env, cqId);
-      await sendText(env, chatId, "✍️ Escribe el nombre del botón:");
+      await sendText(env, chatId, "✍️ Nombre del botón:");
       return;
     }
     if (data.startsWith("adm:rename:")) {
@@ -740,19 +1119,13 @@ async function handleCallbackQuery(env, db, cq) {
     if (data.startsWith("adm:setodd:")) {
       await setAdminState(db, userId, { step: "set_odd", nodeId: Number(parts[2]) });
       await answerCb(env, cqId);
-      await sendText(env, chatId, "💹 Nueva cuota (ej. <code>1.95</code>):");
+      await sendText(env, chatId, "💹 Nueva cuota:");
       return;
     }
     if (data.startsWith("adm:setphoto:")) {
       await setAdminState(db, userId, { step: "set_photo", nodeId: Number(parts[2]) });
       await answerCb(env, cqId);
-      await sendText(env, chatId, "🖼 Envía la foto/captura ahora:");
-      return;
-    }
-    if (data.startsWith("adm:delphoto:")) {
-      await db.prepare(`UPDATE nodes SET photo_file_id=NULL WHERE id=?1`).bind(Number(parts[2])).run();
-      await answerCb(env, cqId, "Foto quitada.");
-      await showAdminNodes(env, db, chatId, userId, Number(parts[2]));
+      await sendText(env, chatId, "🖼 Envía la foto:");
       return;
     }
     if (data.startsWith("adm:toggle:")) {
@@ -760,6 +1133,14 @@ async function handleCallbackQuery(env, db, cq) {
       if (n) await db.prepare(`UPDATE nodes SET is_open=?1 WHERE id=?2`).bind(Number(n.is_open) === 1 ? 0 : 1, Number(n.id)).run();
       await answerCb(env, cqId, "Actualizado.");
       await showAdminNodes(env, db, chatId, userId, Number(parts[2]));
+      return;
+    }
+    if (data.startsWith("adm:confirm_delnode:")) {
+      const nid = Number(parts[2]);
+      await answerCb(env, cqId);
+      await sendText(env, chatId, `⚠️ ¿Eliminar nodo #${nid} y sus hijos?`, {
+        inline_keyboard: [[{ text: "✅ Sí, borrar", callback_data: `adm:delnode:${nid}` }, { text: "❌ Cancelar", callback_data: `adm:nodes:${nid}` }]],
+      });
       return;
     }
     if (data.startsWith("adm:delnode:")) {
@@ -773,25 +1154,32 @@ async function handleCallbackQuery(env, db, cq) {
     if (data === "adm:setbal") {
       await setAdminState(db, userId, { step: "setbal_target" });
       await answerCb(env, cqId);
-      await sendText(env, chatId, "💎 Escribe @usuario o ID numérico:");
+      await sendText(env, chatId, "💎 @usuario o ID:");
       return;
     }
     if (data === "adm:users") {
       await answerCb(env, cqId);
       const list = (await db.prepare(`SELECT user_id, username, balance FROM users ORDER BY balance DESC LIMIT 20`).all()).results || [];
-      await sendText(env, chatId, "👥 <b>USUARIOS</b>\n\n" + (list.map((u) => `• <b>${escapeHtml(u.username || u.user_id)}</b> (<code>${u.user_id}</code>): <b>${fmtMoney(u.balance)}</b>`).join("\n") || "Vacío"), adminMainKeyboard());
+      await sendText(env, chatId, "👥 <b>USUARIOS</b>\n\n" + (list.map((u) => `• ${escapeHtml(u.username || u.user_id)} (<code>${u.user_id}</code>): <b>${fmtMoney(u.balance)}</b>`).join("\n") || "Vacío"), adminMainKeyboard(maint));
       return;
     }
-    if (data === "adm:bets") {
+    if (data.startsWith("adm:bets:")) {
       await answerCb(env, cqId);
-      const pending = (await db.prepare(`SELECT * FROM bets WHERE status='pending' ORDER BY id ASC LIMIT 8`).all()).results || [];
-      if (!pending.length) { await sendText(env, chatId, "✅ Sin apuestas pendientes.", adminMainKeyboard()); return; }
-      for (const b of pending) {
-        await sendText(env, chatId, `⏳ #${b.id} | ID <code>${b.user_id}</code> | Stake: <b>${fmtMoney(b.stake)}</b> @<b>${fmtOdd(b.total_odd)}</b> | Posible: <b>${fmtMoney(b.potential_win)}</b>`, {
+      const stFilter = parts[2] === "review" ? "review" : "pending";
+      const rows = (await db.prepare(`SELECT * FROM bets WHERE status=?1 ORDER BY id ASC LIMIT 8`).bind(stFilter).all()).results || [];
+      if (!rows.length) {
+        await sendText(env, chatId, `✅ Sin apuestas en ${stFilter}.`, {
+          inline_keyboard: [[{ text: "Ver revisión", callback_data: "adm:bets:review" }, { text: "Ver pendientes", callback_data: "adm:bets:pending" }, { text: "🛠 Admin", callback_data: "adm:home" }]],
+        });
+        return;
+      }
+      for (const b of rows) {
+        await sendText(env, chatId, `#${b.id} | <code>${b.user_id}</code> | ${fmtMoney(b.stake)} @${fmtOdd(b.total_odd)} | Bruto: <b>${fmtMoney(b.potential_win)}</b>`, {
           inline_keyboard: [[
             { text: "✅ Ganada", callback_data: `adm:settle:${b.id}:won` },
             { text: "❌ Perdida", callback_data: `adm:settle:${b.id}:lost` },
             { text: "↩️ Anular", callback_data: `adm:settle:${b.id}:void` },
+            { text: "🕵️ Revisar", callback_data: `adm:settle:${b.id}:review` },
           ]],
         });
       }
@@ -800,16 +1188,13 @@ async function handleCallbackQuery(env, db, cq) {
     if (data.startsWith("adm:settle:")) {
       const betId = Number(parts[2]);
       const outcome = parts[3];
-      const bet = await db.prepare(`SELECT * FROM bets WHERE id=?1`).bind(betId).first();
-      if (!bet || bet.status !== "pending") { await answerCb(env, cqId, "Ya resuelta.", true); return; }
-      await db.prepare(`UPDATE bets SET status=?1 WHERE id=?2`).bind(outcome, betId).run();
-      const u = await db.prepare(`SELECT balance FROM users WHERE user_id=?1`).bind(String(bet.user_id)).first();
-      const credit = outcome === "won" ? roundMoney(bet.potential_win) : (outcome === "void" ? roundMoney(bet.stake) : 0);
-      const newBal = roundMoney(Number(u?.balance || 0) + credit);
-      if (credit > 0) await db.prepare(`UPDATE users SET balance=?1 WHERE user_id=?2`).bind(newBal, String(bet.user_id)).run();
-      await answerCb(env, cqId, "Resuelta.");
+      const res = await settleBetAtomic(env, db, betId, outcome, `admin:${userId}`);
+      if (!res.ok) { await answerCb(env, cqId, "Ya resuelto o bloqueado.", true); return; }
+      await answerCb(env, cqId, "Resuelto.");
       await sendText(env, chatId, `✅ Apuesta #${betId} → <b>${outcome.toUpperCase()}</b>.`);
-      try { await sendText(env, Number(bet.user_id), `📣 Apuesta #${betId}: <b>${outcome.toUpperCase()}</b>. Saldo: <b>${fmtMoney(newBal)} fichas</b>.`); } catch {}
+      if (outcome !== "review") {
+        try { await sendText(env, Number(res.bet.user_id), `📣 Apuesta #${betId}: <b>${outcome.toUpperCase()}</b>.` + (res.newBal != null ? ` Saldo: <b>${fmtMoney(res.newBal)}</b>` : "")); } catch {}
+      }
     }
   }
 }
@@ -836,5 +1221,22 @@ export default {
       return new Response("OK", { status: 200 });
     }
     return new Response("Method Not Allowed", { status: 405 });
+  },
+
+  async scheduled(event, env, ctx) {
+    const db = env.DB;
+    if (!db) return;
+    // Hook listo para conectar tu API de resultados; si no hay fuente externa, deja pendientes intactos
+    if (!env.SPORTS_RESULTS_URL) return;
+    try {
+      const resp = await fetch(env.SPORTS_RESULTS_URL);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!Array.isArray(data?.settlements)) return;
+      for (const s of data.settlements) {
+        if (!s?.bet_id || !["won", "lost", "void", "review"].includes(s.outcome)) continue;
+        await settleBetAtomic(env, db, Number(s.bet_id), s.outcome, "cron");
+      }
+    } catch (e) { console.error("cron error:", e); }
   },
 };
